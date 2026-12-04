@@ -350,6 +350,7 @@ def business_view(path: Path, section: str) -> dict:
                     "id": pid,
                     "kind": "daily",
                     "table": p["table"],
+                    "archive_table": p.get("archive_table"),
                     "connection": p.get("connection", "warehouse"),
                     "fields": p["daily_fields"],
                     "filters": p["filters"],
@@ -469,6 +470,10 @@ def load_sales_config(path: Path) -> dict[str, Any]:
         raise ValueError("表头行数需要在 1 到 20 之间")
     for source in [config["catalog"], *platforms]:
         identifier(source["table"])
+        if source.get("archive_table") is not None:
+            identifier(source["archive_table"])
+            if source["archive_table"] == source["table"]:
+                raise ValueError("归档表不能与当前表相同")
         for name in source["fields"].values():
             identifier(name)
         for name in source.get("unique_fields", []):
@@ -624,6 +629,10 @@ def load_forecast_sources(path: Path) -> dict:
     config = business_view(path, "sources")
     for source in [config["catalog"], *config.get("daily", {}).values()]:
         identifier(source["table"])
+        if source.get("archive_table") is not None:
+            identifier(source["archive_table"])
+            if source["archive_table"] == source["table"]:
+                raise ValueError("归档表不能与当前表相同")
         for field in [*source["fields"].values(), *source.get("rolling_fields", {}).values()]:
             identifier(field)
         for field, values in source.get("filters", {}).items():

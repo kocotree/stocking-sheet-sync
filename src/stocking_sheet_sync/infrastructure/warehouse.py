@@ -97,6 +97,74 @@ class SalesReader:
             return self._read_postgres(sql, params)
         return self._read(sql, params)
 
+    def _snapshot_read(
+        self, source: dict, projection: str, condition: str, params: tuple
+    ) -> list[dict]:
+        """按相同SKU/日期条件读取当前及归档快照，仅合并跨表完全相同的副本。
+
+        单表内重复和跨表冲突仍交由原有数量校验处理，不求和或任意选值。
+        """
+        table = identifier(source["table"])
+        archive = source.get("archive_table")
+        if archive is None:
+            return self._source_read(
+                source, f"SELECT {projection} FROM {table} WHERE {condition}", params
+            )
+        archive = identifier(archive)
+        if archive == table:
+            raise ValueError("归档表不能与当前表相同")
+        raw = self._source_read(
+            source,
+            f"SELECT {projection}, 0 AS __snapshot_source FROM {table} WHERE {condition} "
+            f"UNION ALL SELECT {projection}, 1 AS __snapshot_source "
+            f"FROM {archive} WHERE {condition}",
+            params + params,
+        )
+        buckets = ([], [])
+        for row in raw:
+            buckets[row.get("__snapshot_source", 0)].append(
+                {key: value for key, value in row.items() if key != "__snapshot_source"}
+            )
+        current, historical = buckets
+        current_counts = Counter(tuple(sorted(row.items())) for row in current)
+        seen = Counter()
+        result = list(current)
+        for row in historical:
+            key = tuple(sorted(row.items()))
+            seen[key] += 1
+            if seen[key] > current_counts[key]:
+                result.append(row)
+        return result
+
+    def _snapshot_latest(self, source: dict, skus: list[str]) -> list[dict]:
+        """每个SKU走日期索引取最新快照，每批最多100个，避免扫描归档及超长SQL。"""
+        fields = source["fields"]
+        condition, values = _filters(source)
+        tables = [source["table"], source["archive_table"]]
+        if tables[0] == tables[1]:
+            raise ValueError("归档表不能与当前表相同")
+        result = []
+        for offset in range(0, len(skus), 100):
+            queries, params = [], []
+            for table in tables:
+                for sku in skus[offset : offset + 100]:
+                    queries.append(
+                        f"SELECT (SELECT MAX({identifier(fields['date'])}) "
+                        f"FROM {identifier(table)} WHERE {condition} "
+                        f"AND {identifier(fields['sku'])} IN (%s)) AS latest"
+                    )
+                    params.extend([*values, sku])
+            result.extend(
+                self._source_read(
+                    source,
+                    "SELECT MAX(latest) AS latest FROM ("
+                    + " UNION ALL ".join(queries)
+                    + ") AS snapshot_dates",
+                    tuple(params),
+                )
+            )
+        return result
+
     @staticmethod
     def _execute(config: WarehouseSettings, sql: str, params: tuple) -> list[dict]:
         """
@@ -327,6 +395,8 @@ class SalesReader:
         result = {
             "platform": source["id"],
             "source_table": source["table"],
+            "source_tables": [source["table"]]
+            + ([source["archive_table"]] if source.get("archive_table") else []),
             "start": start.isoformat(),
             "end": end.isoformat(),
             "rows": [],
@@ -342,13 +412,17 @@ class SalesReader:
         if sku_scoped:
             condition += f" AND {fields['sku']} IN ({','.join(['%s'] * len(skus))})"
             params += skus
-        latest = self._source_read(
-            source,
-            f"SELECT MAX({fields['date']}) AS latest FROM {table} WHERE {condition}",
-            tuple(params),
+        latest = (
+            self._snapshot_latest(source, skus)
+            if source["kind"] == "snapshot" and source.get("archive_table")
+            else self._source_read(
+                source,
+                f"SELECT MAX({fields['date']}) AS latest FROM {table} WHERE {condition}",
+                tuple(params),
+            )
         )
-        result["latest_source_date"] = (
-            str(latest[0]["latest"]) if latest and latest[0]["latest"] else None
+        result["latest_source_date"] = max(
+            (str(row["latest"]) for row in latest if row["latest"]), default=None
         )
         window_start = end if source["kind"] == "snapshot" else start
         condition += f" AND {fields['date']} >= %s AND {fields['date']} < %s"
@@ -373,10 +447,11 @@ class SalesReader:
             condition += f" AND {fields['sku']} IN ({','.join(['%s'] * len(skus))})"
             params += skus
         if source["kind"] == "snapshot":
-            rows = self._source_read(
+            rows = self._snapshot_read(
                 source,
-                f"SELECT {fields['sku']} AS sku, {fields['row_id']} AS row_id, "
-                f"{fields['quantity']} AS quantity FROM {table} WHERE {condition}",
+                f"{fields['sku']} AS sku, {fields['row_id']} AS row_id, "
+                f"{fields['quantity']} AS quantity",
+                condition,
                 tuple(params),
             )
             counts = Counter(str(row["sku"]) for row in rows)
@@ -501,9 +576,10 @@ class ForecastReader(SalesReader):
             f"{identifier(value)} AS {identifier(key)}" for key, value in fields.items()
         )
         LOG.debug("开始读取日出库：platform=%s start=%s stop=%s", source["id"], start, stop)
-        raw = self._source_read(
+        raw = self._snapshot_read(
             source,
-            f"SELECT {projection} FROM {identifier(source['table'])} WHERE {condition} "
+            projection,
+            f"{condition} "
             f"AND {identifier(fields['date'])} >= %s AND {identifier(fields['date'])} < %s "
             f"AND {identifier(fields['sku'])} IN ({','.join(['%s'] * len(skus))})",
             tuple([*params, (start - offset).isoformat(), (stop - offset).isoformat(), *skus]),
@@ -547,6 +623,8 @@ class ForecastReader(SalesReader):
         result = {
             "platform": source["id"],
             "source_table": source["table"],
+            "source_tables": [source["table"]]
+            + ([source["archive_table"]] if source.get("archive_table") else []),
             "kind": "daily",
             "start": start.isoformat(),
             "end": (stop - timedelta(days=1)).isoformat(),
@@ -581,11 +659,11 @@ class ForecastReader(SalesReader):
             end,
             field,
         )
-        raw = self._source_read(
+        raw = self._snapshot_read(
             source,
-            f"SELECT {identifier(fields['sku'])} AS sku, "
-            f"{identifier(fields['row_id'])} AS row_id, {identifier(field)} AS quantity "
-            f"FROM {identifier(source['table'])} WHERE {condition} "
+            f"{identifier(fields['sku'])} AS sku, "
+            f"{identifier(fields['row_id'])} AS row_id, {identifier(field)} AS quantity",
+            f"{condition} "
             f"AND {identifier(fields['date'])} >= %s AND {identifier(fields['date'])} < %s "
             f"AND {identifier(fields['sku'])} IN ({','.join(['%s'] * len(skus))})",
             tuple([*params, day.isoformat(), (day + timedelta(days=1)).isoformat(), *skus]),
@@ -619,6 +697,8 @@ class ForecastReader(SalesReader):
         result = {
             "platform": source["id"],
             "source_table": source["table"],
+            "source_tables": [source["table"]]
+            + ([source["archive_table"]] if source.get("archive_table") else []),
             "kind": "rolling",
             "source_field": field,
             "start": str(start),

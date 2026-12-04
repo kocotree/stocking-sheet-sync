@@ -74,6 +74,7 @@ header_row = 3
 name = "京东自营"
 kind = "snapshot"
 table = "jd_inventory_product_detail"
+archive_table = "jd_inventory_product_detail_archive"
 connection = "postgres"
 sales_headers = ["自营近30天", "京东自营近30天", "京东自营近30天销量"]
 demand_headers = ["京东自营"]
