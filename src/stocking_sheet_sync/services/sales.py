@@ -72,6 +72,10 @@ def inspect_sales(reader: SalesReader, snapshot: dict, config: dict, as_of: date
     skus = sorted({row["sku"] for row in layout["rows"] if row["sku"]})
     catalog = reader.catalog(config["catalog"], skus)
     match_catalog(layout, catalog)
+    rows = layout["rows"]
+    if "history_styles" in config:
+        rows = [row for row in rows if row["style"] in config["history_styles"]]
+        skus = sorted({row["sku"] for row in rows if row["sku"]})
     sources, entries = [], []
     for platform in config["platforms"]:
         if config.get("selected_platforms") and platform["id"] not in config["selected_platforms"]:
@@ -81,8 +85,8 @@ def inspect_sales(reader: SalesReader, snapshot: dict, config: dict, as_of: date
             from stocking_sheet_sync.domain.sheets.incremental import fill_state
 
             source_rows = []
-            for style in sorted({row["style"] for row in layout["rows"]}):
-                scoped = [row for row in layout["rows"] if row["style"] == style]
+            for style in sorted({row["style"] for row in rows}):
+                scoped = [row for row in rows if row["style"] == style]
                 state = fill_state(
                     snapshot,
                     scoped,
@@ -134,7 +138,7 @@ def inspect_sales(reader: SalesReader, snapshot: dict, config: dict, as_of: date
         for item in source["rows"]:
             by_sku[item["sku"]].append(item)
         col = layout["columns"][platform["id"]]["sales"]
-        for row in layout["rows"]:
+        for row in rows:
             problems = [*row["issues"], *source["issues"]]
             if not col:
                 problems.append("sales_column_unresolved")

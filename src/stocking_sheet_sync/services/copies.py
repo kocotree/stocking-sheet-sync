@@ -45,7 +45,7 @@ def copy_step(
     completed = service.store.finish_step(state, step, result, service._now_text())
     LOG.debug(
         "%s完成：%s",
-        {"original": "原表备份", "filled": "处理副本", "delivery": "交付复制"}[stage],
+        {"original": "原表备份", "filled": "处理副本", "delivery": "交付复制"}.get(stage, stage),
         completed.target_url,
     )
     return completed
@@ -182,20 +182,39 @@ def run_three_copy(service, state: CopyState, summary: SyncSummary) -> SyncSumma
             service.data_client.rename_spreadsheet(filled.target_token, final_name)
             filled = service.store.finish_step_rename(state, filled, final_name)
             LOG.debug("备份命名已保存：token=%s name=%s", filled.target_token, final_name)
-    delivered = copy_step(
-        service,
-        state,
-        "delivery",
-        outcome["source_token"],
-        state.delivery_folder_token,
-        state.target_name,
-    )
+    delivered = known[2]
+    if not delivered and state.request_id.startswith("webhook-"):
+        from stocking_sheet_sync.services.refresh import refresh_delivery
+
+        delivered = refresh_delivery(service, state, original, filled, outcome)
+    if not delivered:
+        delivered = copy_step(
+            service,
+            state,
+            "delivery",
+            outcome["source_token"],
+            state.delivery_folder_token,
+            state.target_name,
+        )
+    if delivered.folder_token != state.delivery_folder_token:
+        raise ValueError("交付文件目录不一致")
+    if delivered.source_token != outcome["source_token"]:
+        candidate = service.store.get_step(state, "candidate")
+        if (
+            not candidate
+            or candidate.status != "copied"
+            or candidate.source_token != outcome["source_token"]
+            or candidate.target_token != delivered.source_token
+        ):
+            raise ValueError("交付来源与已确认的备份不一致")
     summary.target_url = delivered.target_url
     if state.status == "copied":
         if state.target_token != delivered.target_token:
             raise ValueError("交付文件与批次成功记录不一致")
         summary.unchanged = 1
         summary.result = "unchanged"
+        # 交付成功到通知持久化之间重启时，恢复通知；已送达记录自行去重。
+        service._notify_result(state, summary)
         return summary
     result = CopyResult(delivered.name, delivered.target_token, "sheet", delivered.target_url)
     completed = service.store.finish_copy(state, result, delivered.copied_at)

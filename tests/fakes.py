@@ -1,63 +1,68 @@
-from __future__ import annotations
+"""内存实现与正式存储共享占位、条件更新和到期查询接口。"""
 
-import fnmatch
 import threading
 
 
-class FakeRedis:
-    def __init__(self) -> None:
-        self.strings: dict[str, str] = {}
-        self.expirations: dict[str, int] = {}
+class MemoryRecords:
+    def __init__(self, prefix="test"):
+        self.prefix = prefix
+        self.strings = {}
+        self.expirations = {}
+        self._orders = {}
+        self._due = {}
         self._lock = threading.RLock()
 
-    def ping(self) -> bool:
-        return True
+    def set(self, key, value):
+        self.strings[key] = value
 
-    def set(
-        self,
-        key: str,
-        value: str,
-        *,
-        nx: bool = False,
-        ex: int | None = None,
-    ) -> bool | None:
+    def get(self, key):
+        return self.strings.get(key)
+
+    def delete(self, key):
+        for index in (self.strings, self.expirations, self._orders, self._due):
+            index.pop(key, None)
+
+    def create(self, key, value, *, order_id=None, due_at=None):
         with self._lock:
-            if nx and key in self.strings:
-                return None
-            self.strings[key] = value
-            self.expirations.pop(key, None)
-            if ex is not None:
-                self.expirations[key] = ex
+            if key in self.strings:
+                return False
+            self.set(key, value)
+            self._orders[key] = order_id
+            self._due[key] = due_at
             return True
 
-    def get(self, key: str) -> str | None:
+    def replace(self, key, expected, value, *, due_at=None):
         with self._lock:
-            return self.strings.get(key)
+            if self.get(key) != expected:
+                return False
+            self.set(key, value)
+            self._due[key] = due_at
+            return True
 
-    def delete(self, key: str) -> int:
+    def discard(self, key, expected):
         with self._lock:
-            existed = key in self.strings
-            self.strings.pop(key, None)
-            self.expirations.pop(key, None)
-            return int(existed)
+            if self.get(key) == expected:
+                self.delete(key)
 
-    def scan_iter(self, *, match: str):
-        for key in list(self.strings):
-            if fnmatch.fnmatch(key, match):
-                yield key
+    def orders(self, record_id):
+        return [(k, self.get(k)) for k, v in self._orders.items() if v == record_id]
 
-    def eval(self, script: str, key_count: int, key: str, expected: str, *args: str) -> int:
+    def due(self, now, limit):
+        return [(k,) for k, v in self._due.items() if v is not None and v <= now][:limit]
+
+    def acquire(self, key, token, ttl):
         with self._lock:
-            assert key_count == 1
-            if self.strings.get(key) != expected:
-                return 0
-            if "redis.call('EXPIRE'" in script:
-                self.expirations[key] = int(args[0])
-                return 1
-            if "redis.call('SET'" in script:
-                self.set(key, args[0])
-                return 1
-            return self.delete(key)
+            if not self.create(key, token):
+                return False
+            self.expirations[key] = ttl
+            return True
 
-    def close(self) -> None:
-        return None
+    def renew(self, key, token, ttl):
+        with self._lock:
+            if self.get(key) != token:
+                return False
+            self.expirations[key] = ttl
+            return True
+
+    def release(self, key, token):
+        self.discard(key, token)

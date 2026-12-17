@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -15,8 +16,14 @@ def environment(tmp_path, monkeypatch):
     config = replace(service.config, webhook_secret="")
     closed = []
     monkeypatch.setattr(manual_rerun, "load_config", lambda: config)
-    monkeypatch.setattr(bootstrap, "RedisStateStore", lambda *a, **k: service.store)
-    monkeypatch.setattr(service.store, "close", lambda: closed.append("store"))
+    @contextmanager
+    def database(_):
+        try:
+            yield redis
+        finally:
+            closed.append("store")
+
+    monkeypatch.setattr(bootstrap, "database", database)
 
     class Client:
         def __init__(self, cfg, app_id, secret, name):

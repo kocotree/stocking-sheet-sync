@@ -24,6 +24,8 @@ combined_headers = ["市场部其它", "市场部其他"]
 summary_headers = ["需求汇总"]
 # 各平台人工需求栏；市场部平台名称另取下方 demand_headers。
 other_demand_headers = ["天猫", "淘宝", "淘宝部", "抖音", "批发", "达人店", "私域", "字节", "字节部"]
+# 同名子店只在明确的部门分组内计入人工需求。
+demand_header_groups = { "抖音部" = ["官店", "旗舰店", "运动店"] }
 
 [sheet]
 

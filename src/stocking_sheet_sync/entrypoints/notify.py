@@ -90,7 +90,7 @@ def send_manual_notification(
 
 def run(argv: list[str] | None = None) -> int:
     """
-    功能说明：解析命令行参数，并执行一次不访问 Redis 的手动通知。
+    功能说明：解析命令行参数，并执行一次不访问状态库的手动通知。
 
     参数：
         argv：可选命令行参数列表；未传入时读取当前进程参数。

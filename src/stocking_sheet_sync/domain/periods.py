@@ -14,7 +14,9 @@ def previous_year(day: date) -> date:
         return day.replace(year=day.year - 1, day=28)
 
 
-def forecast_window(as_of: date, labels: list[str | None], rules: dict) -> dict:
+def forecast_window(
+    as_of: date, labels: list[str | None], rules: dict, *, deadline: date | None = None
+) -> dict:
     """
     功能说明：识别同款季节并生成当前和去年观察窗口、后续需求窗口。
 
@@ -22,6 +24,7 @@ def forecast_window(as_of: date, labels: list[str | None], rules: dict) -> dict:
         as_of：本次预估日，当前销量不包含该日，未来需求包含该日。
         labels：该款主数据标签集合，每项为逗号分隔文本或空值。
         rules：经过校验的外部预测规则。
+        deadline：本单已确认的截止日期，含当日；为空时沿用季节规则。
     返回值：季节及日期对象组成的字典，所有区间右端均为排除边界；冲突抛错。
     """
     seasons = rules["seasons"]
@@ -39,7 +42,11 @@ def forecast_window(as_of: date, labels: list[str | None], rules: dict) -> dict:
     season = next(iter(kinds))
     summer = date(as_of.year, *seasons["summer_end"])
     winter = date(as_of.year, *seasons["winter_end"])
-    if season == "summer":
+    if deadline is not None:
+        if deadline < as_of:
+            raise ValueError("预测截止日早于基准日")
+        end = deadline
+    elif season == "summer":
         end = summer
     elif season == "winter":
         end = winter if as_of <= winter else date(as_of.year + 1, *seasons["winter_end"])

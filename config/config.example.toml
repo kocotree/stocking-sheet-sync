@@ -11,6 +11,19 @@ link_field_name = "下单表格"
 # 只处理符合这些条件的记录；不需要过滤时填写空对象 {}
 required_fields = { "状态" = "需求收集", "下单状态" = "未完成" }
 
+# 单据明确确认的特殊截止日可配置在 source.forecast_deadlines，按记录ID隔离。
+# [source.forecast_deadlines]
+# recEXAMPLE = "2027-09-30"
+# 同单重搬仍需沿用已确认起点时，按记录配置；未配置则保持原搬运日逻辑。
+# [source.forecast_as_of]
+# recEXAMPLE = "2026-12-10"
+# 已经业务确认的零出库日，仅对该记录、指定平台的去年后续周期生效。
+# [source.zero_shipment_dates.recEXAMPLE]
+# pdd = ["2026-02-17"]
+# 多页签时只接受已核实的明确页签ID；不配置则仍要求唯一识别。
+# [source.sheet_ids]
+# recEXAMPLE = "demo01"
+
 # 目标共享文件夹
 [target]
 # 原始备份及填充处理备份目录
@@ -20,6 +33,8 @@ copy_name_prefix = "市场部-"
 
 # 通知接收人，必须是当前自建应用体系下的 open_id
 [notifications]
+# 仅独立巡检使用，须在正常、异常通知名单内。
+monitor_open_id = ""
 open_ids = [
   "ou_xxxxxxxxxxxxxxxx",
   "ou_yyyyyyyyyyyyyyyy",
@@ -30,8 +45,8 @@ failure_open_ids = [
   "ou_xxxxxxxxxxxxxxxx",
 ]
 
-# Redis String 键命名空间
-[redis]
+# 状态库命名空间，升级时保留原值
+[state]
 key_prefix = "ss"
 
 # Webhook 对外服务地址

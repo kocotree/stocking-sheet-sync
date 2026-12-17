@@ -12,10 +12,12 @@ _CURRENT = ContextVar("run_lease", default=None)
 def assert_run_lock() -> None:
     """检查当前任务的锁是否仍然有效；独立诊断命令不受影响。"""
     lease = _CURRENT.get()
-    if lease is not None and monotonic() >= lease.deadline:
-        lease.lost.set()
-    if lease is not None and lease.lost.is_set():
-        raise RuntimeError("运行锁续期失败或所有权丢失，停止后续操作，请核对本批次状态")
+    while lease is not None:
+        if monotonic() >= lease.deadline:
+            lease.lost.set()
+        if lease.lost.is_set():
+            raise RuntimeError("运行锁续期失败或所有权丢失，停止后续操作，请核对本批次状态")
+        lease = lease.parent
 
 
 class RunLease:
@@ -24,7 +26,7 @@ class RunLease:
         功能说明：维护已获取运行锁的后台续期与失效状态。
 
         参数：
-            store：支持按凭证续期的Redis状态存储。
+            store：支持按凭证续期的状态存储。
             token：当前任务取得的锁凭证。
             ttl_seconds：锁有效期，续期间隔为其三分之一。
         返回值：无。
@@ -40,6 +42,7 @@ class RunLease:
 
     def start(self) -> None:
         """绑定当前任务并启动续期线程。"""
+        self.parent = _CURRENT.get()
         self.context_token = _CURRENT.set(self)
         try:
             self.thread.start()

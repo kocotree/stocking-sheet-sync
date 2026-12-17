@@ -359,3 +359,31 @@ def test_selected_history_overwrite_preserves_other_platforms_and_formulas():
     before["cells"]["K4"] = {"formula": "=999", "value": 999}
     report = inspect_sales(CompleteReader(), before, cfg, date(2026, 9, 12))
     assert build_sales_update(before, report, cfg, partial=True)["summary"]["needs_review"]
+def test_mixed_summary_replaces_legacy_contiguous_sum_but_retains_manual_values():
+    from stocking_sheet_sync.domain.sheets.totals import supplement_row_summaries
+
+    cfg = {
+        "matching": {"header_rows": 3, "summary_headers": ["需求汇总"]},
+        "platforms": [{"demand_headers": ["京东自营", "唯品会"]}],
+    }
+    before = {
+        "sheet_id": "test",
+        "column_count": 4,
+        "cells": {
+            "A3": {"value": "京东自营"},
+            "B3": {"value": "唯品近30天"},
+            "C3": {"value": "唯品会"},
+            "D3": {"value": "需求汇总"},
+            "A4": {"value": 12},
+            "B4": {"value": 50},
+            "C4": {"value": 8},
+            "D4": {"formula": "=SUM(A4:C4)", "value": 70},
+            "D5": {"value": 23},
+            "D6": {"formula": "=100", "value": 100},
+        },
+    }
+    plan = {"summary": {"needs_review": 0}, "total_entries": [], "operations": []}
+    supplement_row_summaries(plan, before, cfg, [4, 5, 6], preserve_custom=True)
+    assert plan["summary_replacements"] == {"D4": "=SUM(A4:C4)"}
+    assert plan["total_entries"][0]["formula"] == "=SUM(A4,C4)"
+    assert plan["total_entries"][0]["expected_quantity"] == 20

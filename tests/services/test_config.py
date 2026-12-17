@@ -21,7 +21,7 @@ copy_name_prefix = "市场部-"
 
 [notifications]
 open_ids = ["ou_first", "ou_second", "ou_first"]
-failure_open_ids = ["ou_failure", "ou_failure"]
+failure_open_ids = ["ou_failure", "on_failure", "ou_failure"]
 
 [redis]
 key_prefix = "ss-test"
@@ -37,6 +37,44 @@ log_level = "WARNING"
 """
 
 
+@pytest.mark.parametrize("deadline", ["2027-09-30", "2027-02-30", "", 123])
+def test_load_config_validates_record_specific_forecast_deadline(tmp_path, deadline):
+    config_path = tmp_path / "config.toml"
+    value = repr(deadline) if isinstance(deadline, str) else str(deadline)
+    config_path.write_text(CONFIG_TEXT + f"\n[source.forecast_deadlines]\nrec_test = {value}\n")
+    env = {
+        "FEISHU_DATA_APP_ID": "cli_data",
+        "FEISHU_DATA_APP_SECRET": "data-secret",
+        "FEISHU_APP_ID": "cli_message",
+        "FEISHU_APP_SECRET": "message-secret",
+    }
+    if deadline == "2027-09-30":
+        loaded = load_config(env=env, config_path=config_path)
+        assert getattr(loaded, "forecast_deadlines", {}) == {"rec_test": "2027-09-30"}
+    else:
+        with pytest.raises(ValueError, match="forecast_deadlines"):
+            load_config(env=env, config_path=config_path)
+
+
+@pytest.mark.parametrize("sheet_id", ["demo01", "not/a/sheet"])
+def test_load_config_validates_explicit_record_sheet(tmp_path, sheet_id):
+    p = tmp_path / "config.toml"
+    p.write_text(CONFIG_TEXT + f'\n[source.sheet_ids]\nrec_test = "{sheet_id}"\n')
+    env = {
+        "FEISHU_DATA_APP_ID": "data",
+        "FEISHU_DATA_APP_SECRET": "secret",
+        "FEISHU_APP_ID": "message",
+        "FEISHU_APP_SECRET": "secret",
+    }
+    if sheet_id == "demo01":
+        assert getattr(load_config(env=env, config_path=p), "sheet_ids", {}) == {
+            "rec_test": "demo01"
+        }
+    else:
+        with pytest.raises(ValueError, match="sheet_ids"):
+            load_config(env=env, config_path=p)
+
+
 def test_load_config_separates_credentials_and_business_settings(tmp_path: Path) -> None:
     config_path = tmp_path / "config.toml"
     config_path.write_text(CONFIG_TEXT, encoding="utf-8")
@@ -47,7 +85,7 @@ def test_load_config_separates_credentials_and_business_settings(tmp_path: Path)
             "FEISHU_DATA_APP_SECRET": "data-secret",
             "FEISHU_MESSAGE_APP_ID": "cli_message",
             "FEISHU_MESSAGE_APP_SECRET": "message-secret",
-            "REDIS_URL": "redis://redis.example:6379/2",
+            "STATE_DATABASE_URL": "postgresql://pg.example/state",
             "WEBHOOK_SECRET": "webhook-secret",
         },
         config_path=config_path,
@@ -60,9 +98,9 @@ def test_load_config_separates_credentials_and_business_settings(tmp_path: Path)
     assert config.base_app_token == "base-token"
     assert config.required_fields == {"状态": "需求收集"}
     assert config.notify_open_ids == ("ou_first", "ou_second")
-    assert config.failure_notify_open_ids == ("ou_failure",)
-    assert config.redis_url == "redis://redis.example:6379/2"
-    assert config.redis_key_prefix == "ss-test"
+    assert config.failure_notify_open_ids == ("ou_failure", "on_failure")
+    assert config.state_database_url == "postgresql://pg.example/state"
+    assert config.state_prefix == "ss-test"
     assert config.lock_ttl_seconds == 180
     assert config.log_level == "WARNING"
     assert config.public_base_url == "https://stock-sync.example.com"

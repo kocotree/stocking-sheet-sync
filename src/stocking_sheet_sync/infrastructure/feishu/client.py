@@ -53,27 +53,34 @@ class FeishuClient(BaseOperations, DriveOperations):
     def close(self) -> None:
         self._client.close()
 
-    def send_card(self, open_id: str, card: dict[str, Any]) -> None:
+    def send_card(
+        self, open_id: str, card: dict[str, Any], *, message_uuid: str = ""
+    ) -> dict[str, Any]:
         """
         功能说明：以应用机器人身份向一个用户发送交互式卡片。
 
         参数：
-            open_id：当前自建应用体系下的用户 open_id。
+            open_id：当前自建应用体系下的用户 open_id；以 on_ 开头时按 union_id 发送，
+                用于暂时查不到某人在该应用下 open_id 的接收人。
             card：飞书 Card 2.0 JSON 对象。
+            message_uuid：同一通知重试时保持不变，使用飞书消息请求去重。
 
-        返回值：无；调用失败时抛出异常。
+        返回值：飞书消息回执；调用失败时抛出异常。
         """
         import json
 
-        self._request(
+        body = {
+            "receive_id": open_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False, separators=(",", ":")),
+        }
+        if message_uuid:
+            body["uuid"] = message_uuid
+        return self._request(
             "POST",
             "/open-apis/im/v1/messages",
-            params={"receive_id_type": "open_id"},
-            json_body={
-                "receive_id": open_id,
-                "msg_type": "interactive",
-                "content": json.dumps(card, ensure_ascii=False, separators=(",", ":")),
-            },
+            params={"receive_id_type": "union_id" if open_id.startswith("on_") else "open_id"},
+            json_body=body,
         )
 
     def _request(

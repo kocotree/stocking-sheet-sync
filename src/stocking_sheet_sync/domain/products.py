@@ -159,6 +159,8 @@ def inspect_sheet(snapshot: dict, config: dict) -> dict:
         }
         if not row["sku"] and not row["style"]:
             continue
+        if isinstance(row["style"], str):
+            row["style"] = row["style"].strip()
         row["row"] = row_no
         row["issues"] = []
         try:

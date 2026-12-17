@@ -11,10 +11,10 @@ import pytest
 from stocking_sheet_sync.domain.models import BaseRecord, CopyResult
 from stocking_sheet_sync.infrastructure.feishu.base import _parse_base_record
 from stocking_sheet_sync.infrastructure.feishu.client import CopyRejected, FeishuApiError
-from stocking_sheet_sync.infrastructure.redis import RedisStateStore
+from stocking_sheet_sync.infrastructure.state import StateStore
 from stocking_sheet_sync.services.sync import SyncBusyError, SyncService, parse_source_sheet
 from stocking_sheet_sync.settings import AppConfig
-from tests.fakes import FakeRedis
+from tests.fakes import MemoryRecords
 
 
 class FakeClient:
@@ -70,7 +70,7 @@ class FakeClient:
             url=f"https://example.feishu.cn/sheets/target-{self.copy_count}",
         )
 
-    def send_card(self, open_id: str, card: dict[str, Any]) -> None:
+    def send_card(self, open_id: str, card: dict[str, Any], *, message_uuid: str = "") -> None:
         self.sent_to.append(open_id)
         self.sent_cards.append(card)
 
@@ -103,8 +103,8 @@ def make_config(tmp_path: Path) -> AppConfig:
         notify_open_ids=("ou_test",),
         failure_notify_open_ids=("ou_failure",),
         lock_ttl_seconds=300,
-        redis_url="redis://localhost:6379/0",
-        redis_key_prefix="stocking-sheet-sync-test",
+        state_database_url="postgresql://unused/db",
+        state_prefix="stocking-sheet-sync-test",
         request_timeout_seconds=15,
         max_retries=3,
         log_level="INFO",
@@ -152,9 +152,9 @@ def test_parse_base_record_supports_record_url() -> None:
 
 def make_service(tmp_path):
     client = FakeClient()
-    redis = FakeRedis()
+    redis = MemoryRecords()
     clock = MutableClock()
-    store = RedisStateStore("redis://unused", "test", client=redis)
+    store = StateStore(redis)
     service = SyncService(make_config(tmp_path), client, client, store, now_provider=clock)
     return service, client, redis, clock
 
@@ -209,7 +209,7 @@ def test_known_rejection_can_retry(tmp_path):
     service, client, redis, _ = make_service(tmp_path)
     client.copy_error = "没有复制权限"
     assert service.run_record("rec_test").result == "failed"
-    assert not redis.strings
+    assert service.store.get_state("rec_test", client.source_token) is None
     assert client.sent_to == ["ou_failure"]
     client.copy_error = ""
     assert service.run_record("rec_test").result == "copied"
@@ -294,9 +294,7 @@ def test_legacy_record_prevents_copy(tmp_path):
                 "monitor_expires_at": "2026-08-24T00:00:00+08:00",
             }
         ),
-        ex=10,
     )
-    service.store.migrate_legacy_records()
     assert service.run_record("rec_test").result == "unchanged"
     assert client.copy_count == 0
     assert key not in redis.expirations
@@ -459,7 +457,7 @@ def test_fill_failure_returns_successful_copy_through_webhook(tmp_path, outcome,
     assert "填充失败：" in caplog.text
     assert "搬运完成：已交付未填充的原表副本，链接：" in caplog.text
     assert "填充未完成" in result["reason"]
-    assert client.sent_to == ["ou_test"]
+    assert client.sent_to == ["ou_test", "ou_failure"]
     card = client.sent_cards[0]
     assert card["header"]["template"] == "orange"
     assert "仅搬运完成" in card["header"]["title"]["content"]
@@ -510,8 +508,7 @@ def test_force_batches_fill_independently_and_preserve_normal_task(tmp_path):
 def test_force_claim_survives_service_restart(tmp_path):
     service, client, redis, clock = make_service(tmp_path)
     first = service.run_record("rec_test", force=True, request_id="fixed-id")
-    new_store = RedisStateStore("redis://unused", "test", client=redis)
-    new_store.migrate_legacy_records()
+    new_store = StateStore(redis)
     restarted = SyncService(service.config, client, client, new_store, now_provider=clock)
     again = restarted.run_record("rec_test", force=True, request_id="fixed-id")
     assert again.result == "unchanged" and again.target_url == first.target_url

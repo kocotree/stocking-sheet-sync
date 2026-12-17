@@ -10,7 +10,9 @@ LOG = logging.getLogger(__name__)
 SUM_RANGE = re.compile(r"=SUM\(\$?([A-Z]+)\$?(\d+):\$?\1\$?(\d+)\)", re.I)
 
 
-def supplement_row_summaries(update: dict, snapshot: dict, config: dict, rows: list[int]) -> None:
+def supplement_row_summaries(
+    update: dict, snapshot: dict, config: dict, rows: list[int], *, preserve_custom: bool = True
+) -> None:
     """
     功能说明：将商品行需求汇总限定为配置匹配的人工需求列，保留销量和预估数据。
 
@@ -19,6 +21,7 @@ def supplement_row_summaries(update: dict, snapshot: dict, config: dict, rows: l
         snapshot：包含表头、合并区域及单元格值的完整快照。
         config：需求汇总标题、人工需求标题及平台别名配置。
         rows：需要汇总的商品行号。
+        preserve_custom：只补空白及更正包含参考列的旧模板连续求和公式。
     返回值：无；汇总列歧义或来源错误时拒绝生成计划。
     """
     matching = config["matching"]
@@ -32,12 +35,18 @@ def supplement_row_summaries(update: dict, snapshot: dict, config: dict, rows: l
         for row in range(int(top), min(int(bottom), header_rows) + 1):
             for col in range(column_number(left), column_number(right) + 1):
                 headers[f"{column_name(col)}{row}"] = headers.get(f"{left}{top}")
-    labels = {}
+    labels, grouped_demands = {}, set()
+    demand_groups = {
+        normalize_text(group): {normalize_text(label) for label in children}
+        for group, children in matching.get("demand_header_groups", {}).items()
+    }
     for index in range(1, snapshot["column_count"] + 1):
         col = column_name(index)
         # 只匹配最底层标题，避免将平台分组下的销量或预估列当成人工需求。
         values = [normalize_text(headers.get(f"{col}{r}")) for r in range(1, header_rows + 1)]
         labels[col] = next((v for v in reversed(values) if v), "")
+        if any(labels[col] in demand_groups.get(parent, set()) for parent in values[:-1]):
+            grouped_demands.add(col)
     summaries = [col for col, label in labels.items() if label in aliases]
     if not summaries:
         return
@@ -46,7 +55,7 @@ def supplement_row_summaries(update: dict, snapshot: dict, config: dict, rows: l
     target_col = summaries[0]
     demands = {normalize_text(v) for v in matching.get("other_demand_headers", [])}
     demands.update(normalize_text(v) for p in config["platforms"] for v in p["demand_headers"])
-    columns = [col for col, label in labels.items() if label in demands]
+    columns = [col for col, label in labels.items() if label in demands or col in grouped_demands]
     if not columns or any(column_number(c) >= column_number(target_col) for c in columns):
         raise ValueError("需求汇总的人工需求列缺失或位置异常，请核对表头")
     count = 0
@@ -56,6 +65,14 @@ def supplement_row_summaries(update: dict, snapshot: dict, config: dict, rows: l
         cell = snapshot["cells"].get(address, {})
         if cell.get("formula") == formula:
             continue
+        if preserve_custom and (cell.get("formula") or cell.get("value") not in (None, "")):
+            templates = {
+                f"=SUM({columns[0]}{row}:{end}{row})"
+                for end in (columns[-1], column_name(column_number(target_col) - 1))
+                if column_number(end) - column_number(columns[0]) + 1 > len(columns)
+            }
+            if (cell.get("formula") or "").upper() not in templates:
+                continue
         values = [snapshot["cells"].get(f"{col}{row}", {}).get("value") for col in columns]
         if any(isinstance(v, str) and v.startswith("#") for v in values):
             raise ValueError(f"需求汇总来源存在错误值：{address}")

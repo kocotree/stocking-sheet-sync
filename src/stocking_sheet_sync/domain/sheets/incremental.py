@@ -14,7 +14,7 @@ def filled(cell):
     return bool(cell.get("formula")) or cell.get("value") not in (None, "")
 
 
-def fill_state(snapshot, rows, columns, *, forecast, overwrite):
+def fill_state(snapshot, rows, columns, *, forecast, overwrite, history=True):
     """
     功能说明：按款式平台确定补充状态。
 
@@ -24,11 +24,13 @@ def fill_state(snapshot, rows, columns, *, forecast, overwrite):
     """
     if overwrite:
         return "强制重填"
-    history = ["sales", "previous", "future"] if forecast else ["sales"]
+    history_metrics = (
+        (["sales", "previous", "future"] if forecast else ["sales"]) if history else []
+    )
     present = [
         filled(snapshot["cells"].get(f"{columns.get(m, '')}{r['row']}", {}))
         for r in rows
-        for m in history
+        for m in history_metrics
     ]
     predictions = (
         [

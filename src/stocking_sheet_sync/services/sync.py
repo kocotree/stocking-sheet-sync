@@ -4,6 +4,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -20,8 +21,10 @@ from stocking_sheet_sync.domain.models import (
 )
 from stocking_sheet_sync.infrastructure.feishu.client import CopyRejected
 from stocking_sheet_sync.infrastructure.lease import RunLease, assert_run_lock
-from stocking_sheet_sync.infrastructure.redis import RedisStateStore
+from stocking_sheet_sync.infrastructure.notification_outbox import NotificationPersistenceError
+from stocking_sheet_sync.infrastructure.state import StateStore
 from stocking_sheet_sync.services.notification import build_sync_card
+from stocking_sheet_sync.services.notification_delivery import NotificationDelivery
 from stocking_sheet_sync.services.source_filter import exclusive_source_reason
 from stocking_sheet_sync.settings import AppConfig
 
@@ -36,7 +39,9 @@ class DataClient(Protocol):
 
 
 class MessageClient(Protocol):
-    def send_card(self, open_id: str, card: dict[str, Any]) -> None: ...
+    def send_card(
+        self, open_id: str, card: dict[str, Any], *, message_uuid: str = ""
+    ) -> dict[str, Any] | None: ...
 
 
 class SyncBusyError(RuntimeError):
@@ -49,7 +54,7 @@ class SyncService:
         config: AppConfig,
         data_client: DataClient,
         message_client: MessageClient,
-        store: RedisStateStore,
+        store: StateStore,
         logger: logging.Logger | None = None,
         *,
         now_provider: Callable[[], datetime] | None = None,
@@ -63,7 +68,7 @@ class SyncService:
             config：源多维表、目标文件夹、去重锁及通知配置。
             data_client：读取多维表和复制表格的数据客户端。
             message_client：发送飞书通知的消息客户端。
-            store：保存搬运状态和并发锁的 Redis 存储。
+            store：保存搬运状态和并发锁的状态库。
             logger：可选日志记录器。
             now_provider：可选时间提供函数，默认使用当前 UTC 时间。
             history_filler：可选历史填充流程，接收副本记录与执行占位。
@@ -79,6 +84,109 @@ class SyncService:
         self._now_provider = now_provider or (lambda: datetime.now(UTC))
         self.history_filler = history_filler
         self.forecast_filler = forecast_filler
+
+    def _notification_delivery(self) -> NotificationDelivery:
+        return NotificationDelivery(
+            self.store.notifications,
+            self.message_client,
+            self.logger,
+            lambda: self._now_provider().timestamp(),
+            # 兼顾鉴权和消息 HTTP 的各次超时与退避；过期占位可恢复。
+            max(
+                300,
+                int(
+                    (2 * self.config.request_timeout_seconds + 1) * self.config.max_retries
+                    + 2**self.config.max_retries
+                    + 60
+                ),
+            ),
+            recipients=set(self.config.notify_open_ids + self.config.failure_notify_open_ids),
+            monitor=self.config.monitor_open_id,
+        )
+
+    def retry_notifications(self) -> None:
+        """只补发到期通知，不读取、复制或填写业务表。"""
+        self._notification_delivery().retry()
+
+    def recover_delivered_notification(self, record_id: str, request_id: str) -> SyncSummary | None:
+        """从已保存的交付及填充结果恢复通知，不重新读取源记录或执行填充。"""
+        state = self.store.get_request_state(record_id, request_id)
+        if state is None or state.status != "copied":
+            return None
+        summary = SyncSummary(
+            scanned=1,
+            unchanged=1,
+            result="unchanged",
+            force=True,
+            request_id=request_id,
+            target_url=state.target_url,
+        )
+        if state.workflow == "triple":
+            outcome = self.store.get_outcome(state)
+            steps = [
+                self.store.get_step(state, name) for name in ("original", "filled", "delivery")
+            ]
+            if outcome is None or any(step is None or step.status != "copied" for step in steps):
+                raise ValueError("已交付批次结果不完整，不能恢复成功通知")
+            if steps[2].target_token != state.target_token:
+                raise ValueError("交付文件身份不一致，不能恢复成功通知")
+            for key in (
+                "history_status",
+                "forecast_status",
+                "fill_degraded",
+                "reason",
+                "fill_report_path",
+                "delivery_source",
+                "notification_details",
+            ):
+                if key in outcome:
+                    setattr(summary, key, outcome[key])
+            summary.original_backup_url = steps[0].target_url
+            summary.filled_backup_url = steps[1].target_url
+        else:
+            details = self.store.get_fill(state)
+            history = state.history_enabled or state.new_history_enabled
+            forecast = state.forecast_enabled or state.new_forecast_enabled
+            if (history or forecast) and (details is None or details.status == "running"):
+                return None
+            if details:
+                summary.fill_report_path = details.report_path
+                summary.notification_details = details.notification_details
+            if history:
+                summary.history_status = details.history_status or details.status
+            if forecast:
+                summary.forecast_status = details.forecast_status or details.status
+            if details and details.status != "completed":
+                self._degrade_fill(summary, details.reason or "填充需要核验")
+        self._notify_result(state, summary)
+        return summary
+
+    def notify_failure(
+        self,
+        record_id: str,
+        reason: str,
+        *,
+        request_id: str = "",
+        source_name: str = "",
+        record_url: str = "",
+    ) -> None:
+        """读取原始记录失败或后台终止时，仍使用记录编号告警。"""
+        card = build_sync_card(
+            original_name=source_name or f"下单记录 {record_id}",
+            record_url=record_url or self._record_url(record_id),
+            status="failure",
+            reason=reason,
+            target_folder_token=self.config.target_folder_token,
+        )
+        self._notify(
+            self.config.failure_notify_open_ids, card, event=f"failure:{request_id or record_id}"
+        )
+
+    def _record_url(self, record_id: str) -> str:
+        return (
+            f"https://kocotree.feishu.cn/base/{self.config.base_app_token}"
+            f"?table={self.config.base_table_id}&record={record_id}"
+        )
 
     def run_record(
         self, record_id: str, *, force: bool = False, request_id: str = ""
@@ -152,11 +260,10 @@ class SyncService:
                 if current.status == "copied":
                     summary.unchanged = 1
                     summary.result, summary.reason = "unchanged", "源表格已搬运"
-                    active = self._fill_copy(current, summary)
-                    if active:
-                        self._notify_result(current, summary)
+                    self._fill_copy(current, summary)
+                    self._notify_result(current, summary)
                     return summary
-                raise RuntimeError("该源表格已有未确认的搬运，请核对目标文件夹及 Redis 状态")
+                raise RuntimeError("该源表格已有未确认的搬运，请核对目标文件夹及状态库记录")
             if not record_url:
                 raise RuntimeError("多维表记录缺少原始记录链接")
             batch_id = uuid.uuid4().hex
@@ -182,6 +289,11 @@ class SyncService:
                 target_name=f"{self.config.copy_name_prefix}{source_name}",
                 backup_name=f"{source_name}-{batch_time}",
             )
+            if state.workflow == "triple" and request_id.startswith("webhook-"):
+                from stocking_sheet_sync.services.refresh import unchanged
+
+                if unchanged(self, state, summary):
+                    return summary
             if not self.store.begin_copy(state):
                 raise RuntimeError("该源表格已被其他任务接管，请重新检查搬运状态")
             if state.workflow == "triple":
@@ -209,6 +321,8 @@ class SyncService:
             self._notify_result(current, summary)
             return summary
         except Exception as error:
+            if isinstance(error, NotificationPersistenceError):
+                raise
             summary.failed = 1
             summary.result, summary.reason = "failed", str(error)
             self.logger.exception("搬运处理失败：record_id=%s", record_id)
@@ -221,18 +335,17 @@ class SyncService:
                     summary.forecast_status = "needs_review"
                 self._notify_result(current, summary)
                 return summary
-            if record_url and self.config.failure_notify_open_ids:
+            if self.config.failure_notify_open_ids:
                 try:
-                    card = build_sync_card(
-                        original_name=source_name,
+                    self.notify_failure(
+                        record_id,
+                        str(error),
+                        request_id=request_id,
+                        source_name=source_name if record_url else "",
                         record_url=record_url,
-                        status="failure",
-                        target_folder_token=self.config.target_folder_token,
-                        reason=str(error),
-                        original_backup_url=summary.original_backup_url,
-                        filled_backup_url=summary.filled_backup_url,
                     )
-                    self._notify(self.config.failure_notify_open_ids, card)
+                except NotificationPersistenceError:
+                    raise
                 except Exception:
                     self.logger.exception("生成失败通知卡片失败：record_id=%s", record_id)
             return summary
@@ -325,7 +438,8 @@ class SyncService:
                 as_of = (
                     previous.as_of
                     if previous
-                    else datetime.fromisoformat(state.copied_at)
+                    else self.config.forecast_as_of.get(state.record_id)
+                    or datetime.fromisoformat(state.copied_at)
                     .astimezone(timezone(timedelta(hours=8)))
                     .date()
                     .isoformat()
@@ -342,6 +456,21 @@ class SyncService:
                     forecast_enabled=self.config.fill_forecast_enabled,
                     new_history_enabled=self.config.fill_new_history_enabled,
                     new_forecast_enabled=self.config.fill_new_forecast_enabled,
+                    forecast_deadline=(
+                        previous.forecast_deadline
+                        if previous
+                        else self.config.forecast_deadlines.get(state.record_id, "")
+                    ),
+                    sheet_id=(
+                        previous.sheet_id
+                        if previous
+                        else self.config.sheet_ids.get(state.record_id, "")
+                    ),
+                    zero_shipment_dates=deepcopy(
+                        previous.zero_shipment_dates
+                        if previous
+                        else self.config.zero_shipment_dates.get(state.record_id, {})
+                    ),
                 )
                 if not self.store.begin_fill(state, claim):
                     raise RuntimeError("填充已由其他任务接管，请核对状态")
@@ -419,17 +548,35 @@ class SyncService:
         参数：
             summary：已确认副本存在的结果汇总，原位更新整体结果。
             reason：填充未完成的具体原因。
-        返回值：无；不修改副本内容或 Redis 中的填充占位。
+        返回值：无；不修改副本内容或状态库中的填充占位。
         """
         summary.fill_degraded = True
         summary.failed = 0
         summary.result = "copied" if summary.copied else "unchanged"
-        summary.reason = "已降级为仅搬运，填充未完成：" + reason
+        summary.reason = "已降级为仅搬运，填充未完成\n" + reason
         self.logger.warning("填充失败：%s", reason)
 
     def _notify_result(self, state: CopyState, summary: SyncSummary) -> None:
         """按 summary 发送 state 的阶段结果卡片，通知异常不会改变已保存的去重记录。"""
         try:
+            if state.workflow == "triple":
+                try:
+                    if state.status == "copied":
+                        target = self.store.working_target(state)
+                        if target != state:
+                            # 已合并批次只返回有效原表，禁止按历史收据重建旧卡片。
+                            summary.target_url = target.target_url
+                            return
+                    notice = self.store.refresh_notice(state)
+                except Exception as error:
+                    raise NotificationPersistenceError(
+                        "无法读取更新说明，保留任务等待恢复"
+                    ) from error
+                if notice:
+                    summary.notification_details = {
+                        **summary.notification_details,
+                        "refresh": notice,
+                    }
             card = build_sync_card(
                 original_name=state.source_name,
                 record_url=state.record_url,
@@ -445,12 +592,16 @@ class SyncService:
                 original_backup_url=summary.original_backup_url,
                 filled_backup_url=summary.filled_backup_url,
             )
-            self._notify(
+            receivers = (
                 self.config.failure_notify_open_ids
                 if summary.failed
-                else self.config.notify_open_ids,
-                card,
+                else self.config.notify_open_ids
             )
+            if summary.fill_degraded:
+                receivers = tuple(dict.fromkeys((*receivers, *self.config.failure_notify_open_ids)))
+            self._notify(receivers, card, event=f"copy:{state.attempt_id}")
+        except NotificationPersistenceError:
+            raise
         except Exception:
             self.logger.exception("副本结果通知失败：record_id=%s", state.record_id)
 
@@ -458,13 +609,8 @@ class SyncService:
         value = self._now_provider()
         return format_shanghai_time(value if value.tzinfo else value.replace(tzinfo=UTC))
 
-    def _notify(self, open_ids: tuple[str, ...], card: dict[str, Any]) -> None:
-        for open_id in dict.fromkeys(open_ids):
-            try:
-                self.message_client.send_card(open_id, card)
-                self.logger.debug("搬运通知发送成功：open_id=%s", open_id)
-            except Exception:
-                self.logger.exception("搬运通知发送失败：open_id=%s", open_id)
+    def _notify(self, open_ids: tuple[str, ...], card: dict[str, Any], *, event: str) -> None:
+        self._notification_delivery().send(event, open_ids, card)
 
 
 def parse_source_sheet(value: Any) -> SourceSheet | None:

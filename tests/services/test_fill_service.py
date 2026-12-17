@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -98,6 +99,20 @@ def test_complete_pipeline_preserves_demand_and_uses_one_warehouse_read(tmp_path
     assert reader.dates == [date(2026, 9, 12)] * len(config()["platforms"])
     assert (tmp_path / "layout-verification.json").exists()
     assert (tmp_path / "sales-verification.json").exists()
+
+
+def test_history_fill_honors_explicit_sheet_when_automatic_selection_is_ambiguous(
+    tmp_path, monkeypatch
+):
+    filler, copy, claim, _, writes = setup_fill(tmp_path, monkeypatch)
+    claim = replace(claim, sheet_id="test")
+
+    def ambiguous(*args):
+        raise ValueError("多个合格页签")
+
+    monkeypatch.setattr(filler, "find_sheet", ambiguous)
+    assert filler(copy, claim)["status"] == "completed"
+    assert writes == ["layout", "sales"]
 
 
 def test_missing_history_blocks_layout_and_sales_before_any_mutation(tmp_path, monkeypatch):

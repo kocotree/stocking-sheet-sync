@@ -1,15 +1,26 @@
 # 运行与排错
 
-## Docker运行
+## 平台运行
 
-准备宿主机 `config/config.toml`、`config/rules.toml`、`.env`、`artifacts` 和 `logs` 目录；确认配置对应的数仓、京东自营源 PostgreSQL、Redis 及飞书目录可访问。仓库Compose使用镜像标签，代码修改需要构建/发布对应镜像后才能在服务器生效。
+首次使用 PostgreSQL 版本前先完成[状态迁移与验收](postgres-migration.md)。首次安装由维护者按迁移手册操作，发布工作流只更新运行中的服务。
+
+在平台应用目录使用以下 Bash 命令。后续示例共用此函数。
 
 ```bash
-docker compose up -d
-docker compose logs -f stocking-sheet-sync
+stock_sync_compose() {
+    docker compose --env-file release.env -f compose.platform.yaml --profile live "$@"
+}
+stock_sync_compose ps
+stock_sync_compose logs --tail 30 stocking-sheet-sync stocking-sheet-monitor
 ```
 
-单个应用容器内运行一个应用进程，Waitress接收HTTP请求，后台线程串行处理任务，使用已有Redis；服务监听5000端口，Compose通过Traefik提供HTTPS。配置目录默认映射到 `/app/config`。本地开发可运行：
+### 升级与校验
+
+- 手动运行 CD 时默认仅校验。工作流构建镜像并按摘要拉取，在短时容器内核对配置、消费锁、队列、通知和数据库连接，现有应用与巡检继续运行。
+- 手动选中 `deploy` 或推送新版 `v*` 标签才会更新服务。先确认当前分支已使用平台工作流，避免触发旧版本中的发布脚本。部署前应在低峰核对原表、队列和通知，更新后检查公开入口、消费锁及巡检。
+- 正式发布保留上一版的 `release.env` 和 `compose.platform.yaml`。若 Compose 启动或健康检查失败，脚本尝试用上一版配置启动同平台的两个服务。人工接管前核对实际容器与日志，禁止直接重启旧机消费者。
+
+单个应用容器内运行一个应用进程，Waitress接收HTTP请求，后台线程串行处理任务，使用独立状态库；服务监听5000端口，Compose通过Traefik提供HTTPS。配置目录默认映射到 `/app/config`。本地开发可运行：
 
 ```bash
 uv run stocking-sheet-sync serve
@@ -23,9 +34,17 @@ uv run stocking-sheet-sync serve
 {"record_id":"rec_xxx"}
 ```
 
-成功入队返回HTTP 202，例如 `{"status":"accepted","task_id":"123-0","record_id":"rec_xxx"}`；这是接收确认，最终结果通过原有通知和日志查看。入队失败返回503，可重新触发；每次重新发送请求都会产生独立批次；客户端自动重发同样会产生新批次。`/healthz`仅表示Web进程可响应，不代表后台消费和外部依赖均可用。
+成功入队返回HTTP 202，例如 `{"status":"accepted","task_id":"123-0","record_id":"rec_xxx"}`；这是接收确认，最终结果通过原有通知和日志查看。入队失败返回503，可重新触发；相同请求再次入队后，未变更的同单复用原交付，不重复搬运和通知。`/healthz`仅表示Web进程可响应，不代表后台消费和外部依赖均可用。
 
-Webhook自动创建独立批次，不接受手动批次参数。真实业务自动化由使用者选择测试记录触发，首先交付到测试目录。
+Webhook 不接受手动批次参数。真实业务自动化由使用者选择测试记录触发，首先交付到测试目录。
+
+## 独立巡检
+
+在 `[notifications]` 配置 `monitor_open_id`，接收人须同时在成功和失败名单。创建与服务用户权限相符的持久目录 `monitor` 后运行 `stock_sync_compose up -d stocking-sheet-monitor`。主服务和巡检需采用同版本镜像。用 `stock_sync_compose logs --tail=10 stocking-sheet-monitor` 查看最近检查。
+
+每 5 分钟核对内网健康接口、应用状态库、消费锁、队列和发给巡检接收人的待发通知。任务或待发结果超过 15 分钟视为积压。每 15 分钟只查询符合条件的记录状态和表格链接，按原专供排除规则对照交付收据，检查缺失链接和未交付。连续两次发现同一问题才通知，恢复后通知一次。接收人身份不随业务卡片扩散。
+
+巡检只读，不重新计算或补单。已交付后同链接内容变更仍需要 Webhook 触发。巡检本身、整机或外网全部不可用时，需要主机外部监测。
 
 ## 本地Webhook测试
 
@@ -47,40 +66,48 @@ print(response.status_code, response.text)
 PYTHON
 ```
 
-202表示入队成功。任务实际执行复制、填充和配置中的通知；测试时使用测试目录和接收人。相同记录再次触发也会独立搬运和填充；可重复使用同一条测试记录。按Ctrl+C停止服务，等待当前任务结束。
+202表示入队成功。任务实际执行复制、填充和配置中的通知；测试时使用测试目录和接收人。同单自动重触发会比较原始结构，未变时返回原链接。测试首次搬运需使用独立测试记录。按Ctrl+C停止服务，等待当前任务结束。
 
 ## 手动重搬
 
 ```bash
-docker compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync rerun --record-id rec_xxx
+stock_sync_compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync rerun --record-id rec_xxx
 ```
 
 命令输出 `request_id`。同一次操作遇到中断或失败，用同一标识恢复：
 
 ```bash
-docker compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync rerun --record-id rec_xxx --request-id batch_xxx
+stock_sync_compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync rerun --record-id rec_xxx --request-id batch_xxx
 ```
 
-每次省略标识都会创建新批次。源表内容更新但token不变时，也使用手动重搬。
+手动 `rerun` 保留独立新建交付的语义，省略标识会创建新批次。日常同单结构更新用自动触发，手动强制重搬不走自动继承流程。
 
 ## 指定表格原地填充
 
 ```bash
 # 只填历史
-docker compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "https://kocotree.feishu.cn/sheets/表格token" --history
+stock_sync_compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "https://kocotree.feishu.cn/sheets/表格token" --history
 # 只填预测
-docker compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "https://kocotree.feishu.cn/sheets/表格token" --forecast
+stock_sync_compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "https://kocotree.feishu.cn/sheets/表格token" --forecast
 # 同时填写
-docker compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "https://kocotree.feishu.cn/sheets/表格token" --history --forecast
+stock_sync_compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "https://kocotree.feishu.cn/sheets/表格token" --history --forecast
 ```
 
 直接修改指定表格，不复制、不通知；只操作市场部字段，保留已有不同内容和公式。`--platform` 支持平台ID或完整中文名称，可重复指定；省略为全部平台。平台ID为 `jd_self`、`jd_pop`、`pdd`、`vip`、`tmall_supermarket`。`--overwrite` 允许覆盖所选历史/预测单元格已有值，原公式、人工需求和其他平台数据保持不变；来源不足时仍跳过，不以0覆盖。
 
 ```bash
-docker compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "表格链接" --history --forecast --platform pdd --platform vip --overwrite
+stock_sync_compose exec stocking-sheet-sync /app/.venv/bin/stocking-sheet-sync fill --url "表格链接" --history --forecast --platform pdd --platform vip --overwrite
 ```
 
 命令参数决定填充项目，不受自动流程的新老品开关影响；新品预测仍未支持。默认采用上海当天日期，可用 `--as-of YYYY-MM-DD` 指定基准日。通过链接的 `sheet` 参数或 `--sheet-id` 选择工作表，否则自动识别唯一的下单工作表。
+
+同一页签混放新老款时按款处理。新品只补近 30 天历史，老款默认沿用季节规则。特殊单据使用 `--forecast-deadline YYYY-MM-DD` 指定已确认的截止日，包含当天；自动流程使用 `source.forecast_deadlines` 按源记录ID配置，并将日期冻结到FillState。补填旧单要沿用旧批次基准日。已有不同周期的历史保留原日期和数量，该周期及依赖预估阻断；`--overwrite` 不用于将不同周期混为一列。
+
+明细表某平台无出库记录日目前仍保留待核对。DWD整表刷新成功不能证明其上游API已完整取数；未取得上游完成凭据前，不自动把缺记录日认定为零。排查应由数据链路的实际加载证据完成，不能让业务人员批准统一补零。
+
+飞书批量写入API不提供请求版本条件，当前写前回读与POST之间仍有并发窗口。自动流程仅填写处理备份，再生成交付副本；不要与人工同时编辑处理备份。对已有协作表执行手动fill时，应先安排停止并行编辑。应用状态库锁只能协调本程序，不能锁住人的浏览器编辑；不能宣称完全防止并发人工覆盖。
+
+已明确的目标页签可按源记录配置 `source.sheet_ids`，同样随批次冻结；未配置且存在多个合格页签时仍停止选择。原表中“下单数量”主页面的明确ID可用于该单据，不能推广为所有表默认选择第一个页签。
 
 与后台任务共用运行锁，忙碌时退出码为3；完成为0，部分完成或待核对为2，执行异常为1。成功回读后清理临时文件，未完成报告按容量上限保留。来源缺少所需日期时对应平台保持待核对，不替换统计日期。
 
@@ -92,7 +119,7 @@ CLI包含 `serve`、`rerun`、`fill` 三个入口；`serve`用于容器启动服
 - 填充降级：交付原始备份，处理备份保留现场，查看原因和阶段状态。
 - 已搬运：同一任务恢复时复用该批次交付链接。
 - 忙碌：等待运行中的任务结束；重搬使用相同请求标识。
-- 结果未确认：先核对实际文件与Redis阶段占位，不直接删除状态重试。
+- 结果未确认：先核对实际文件与应用状态库阶段占位，不直接删除状态重试。
 - 新品预测规则未实现：不套用老品公式，按新品历史开关处理。
 
 ## 权限与排查
@@ -103,14 +130,14 @@ INFO日志显示任务开始、复制结果、填充失败原因和最终交付�
 
 后台串行执行，运行锁默认300秒，每100秒自动续期。后台连接异常自动重试；容器进程退出后由Docker重启，未确认任务优先恢复。容器停止时后台线程最多等待300秒完成当前任务，Compose停止宽限期为330秒；超时终止留下的未确认任务在启动后恢复，结果未知的写入仍按原有占位规则核验。
 
-执行失败默认最多3次、间隔10秒，锁忙等待不消耗次数。终态任务结果保留7天，业务去重永久保存。Redis应配置适合运行环境的持久化策略；不要手动裁剪未完成队列。手动 `rerun` 仍直接执行并等待结果，与后台线程共享业务运行锁。
+执行失败默认最多3次、间隔10秒，锁忙等待不消耗次数。终态任务结果保留7天，业务去重永久保存。定期备份状态库，禁止清空未完成队列。手动 `rerun` 仍直接执行并等待结果，与后台线程共享业务运行锁。
 
 
 ## 日志保留
 
 控制台和 `logs/app.log` 同步输出日志。每个任务用开始、结束分隔，记录批次标识和总耗时；INFO保留业务进度及异常，DEBUG提供逐SKU、字段映射和接口细节。
 
-每个日志文件达到10 MiB后滚动，保留5份旧文件（`app.log.1` 至 `app.log.5`）。服务器目录映射为 `/home/yatui/stocking-sheet-sync/logs:/app/logs`，容器重建后仍可查看。
+每个日志文件达到10 MiB后滚动，保留5份旧文件（`app.log.1` 至 `app.log.5`）。服务器目录映射为 `./logs:/app/logs`，容器重建后仍可查看。
 
 ```bash
 tail -f logs/app.log
@@ -128,6 +155,8 @@ tail -f logs/app.log
 - 填充降级：显示仅搬运完成，说明交付的是未填充原表。
 - 搬运失败：显示失败原因；没有结果链接时按钮指向原始记录。
 - 手动通知未提供填充结果：显示未核验，不推断填写成功。
+
+已交付的结果和部分完成通知发给 `notifications.open_ids`。未能填充、仍交付原表时同时通知常规名单和 `notifications.failure_open_ids`，相同接收标识只发一次。无法交付的失败发给异常名单。接收人须在消息应用的可用范围内。
 
 平台摘要随批次和填充状态保存，恢复任务不依赖本地临时报告。自动填充和手动fill按款式、平台及历史指标隔离：某款某个历史周期来源不可用时，该指标留空，可用历史和其他款继续填写；已有历史冲突时保护该款该平台对应指标并跳过预测。预测依赖完整历史，单独判断是否填写。合计按实际保留和写入的数量核验，卡片显示部分完成及具体原因。部分平台异常的临时报告按容量上限保留。商品身份、共享表格结构异常或写入核验失败时，整份表降级为仅搬运；全部平台不可用时同样降级。
 

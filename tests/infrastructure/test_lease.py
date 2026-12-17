@@ -3,13 +3,13 @@ from threading import Event
 import pytest
 
 from stocking_sheet_sync.infrastructure.lease import RunLease, assert_run_lock
-from stocking_sheet_sync.infrastructure.redis import RedisStateStore
-from tests.fakes import FakeRedis
+from stocking_sheet_sync.infrastructure.state import StateStore
+from tests.fakes import MemoryRecords
 
 
 def test_renew_only_owned_existing_lock():
-    redis = FakeRedis()
-    store = RedisStateStore("redis://unused", "lease-test", client=redis)
+    redis = MemoryRecords()
+    store = StateStore(redis)
     token = store.acquire_run_lock(3)
     assert store.renew_run_lock(token, 9)
     assert redis.expirations[store._lock_key] == 9
@@ -76,3 +76,19 @@ def test_expired_local_deadline_stops_work_even_before_renewal_thread():
         store.renew_run_lock.assert_not_called()
     finally:
         lease.close()
+
+
+def test_business_lease_cannot_mask_worker_lease_loss():
+    from unittest.mock import Mock
+    worker, task = RunLease(Mock(), "worker", 300), RunLease(Mock(), "order", 300)
+    worker.start()
+    try:
+        task.start()
+        try:
+            worker.lost.set()
+            with pytest.raises(RuntimeError, match="运行锁"):
+                assert_run_lock()
+        finally:
+            task.close()
+    finally:
+        worker.close()

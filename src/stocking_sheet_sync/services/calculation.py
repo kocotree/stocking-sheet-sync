@@ -151,6 +151,10 @@ def inspect_forecast(
     requested_rows: list[dict] | None = None,
     snapshot: dict | None = None,
     company_window=None,
+    new_history: bool | None = None,
+    legacy_history: bool = True,
+    forecast_deadline: date | None = None,
+    zero_shipment_dates: dict[str, list[str]] | None = None,
 ) -> dict:
     """
     功能说明：逐款逐平台组装真实历史数据，生成只读预测及待核对证据。
@@ -166,7 +170,9 @@ def inspect_forecast(
         requested_rows：可选需求表商品行，仅按其中SKU查询主数据、标签及销量。
         snapshot：可选原始表格快照，用于读取全公司近30天销量。
         company_window：可选公司出库查询函数，用于补齐表内缺失的公司销量。
-    返回值：款式主数据、日期、来源查询证据、各平台结果及汇总；不写飞书或Redis。
+        forecast_deadline：本单已确认的截止日期。
+        zero_shipment_dates：本单按平台确认的零出库日，只用于去年后续周期。
+    返回值：款式主数据、日期、来源查询证据、各平台结果及汇总；不写飞书或状态库。
     """
     styles = sorted(set(styles))
     pattern = re.compile(layout_rules["layout"]["style_pattern"])
@@ -185,18 +191,26 @@ def inspect_forecast(
         catalog = [record for record in catalog if record["sku"] in wanted]
         match_catalog({"rows": requested}, catalog)
         LOG.debug("按需求表读取主数据：rows=%d skus=%d", len(requested), len(wanted))
-    company_source = read_company_sales(snapshot, requested or [], rules, as_of=as_of)
-    if company_window is not None and snapshot is not None and requested:
+
+    def is_new(style):
+        match = pattern.match(str(style))
+        return bool(match and match["year"] == f"{layout_rules['layout']['new_year']:02d}")
+
+    legacy_rows = [
+        row for row in requested or [] if new_history is None or not is_new(row["style"])
+    ]
+    company_source = read_company_sales(snapshot, legacy_rows, rules, as_of=as_of)
+    if company_window is not None and snapshot is not None and legacy_rows:
         from stocking_sheet_sync.services.company import resolve_company_sales
 
         company_source = resolve_company_sales(
             snapshot,
-            requested,
+            legacy_rows,
             catalog,
             as_of,
             rules,
             company_window,
-            overwrite=sales_config.get("overwrite", False),
+            overwrite=new_history is None and sales_config.get("overwrite", False),
         )
     existing_fields = {}
     existing_columns = {}
@@ -232,13 +246,16 @@ def inspect_forecast(
         records = [r for r in catalog if r["style"] == style]
         skus = sorted({r["sku"] for r in records if isinstance(r["sku"], str) and r["sku"]})
         group = {"style": style, "skus": skus, "catalog": records, "issues": [], "platforms": []}
+        history_only = new_history is not None and is_new(style)
+        if history_only:
+            group.update(history_only=True, history_enabled=new_history)
         groups.append(group)
         if requested is not None:
             for row in requested:
                 if str(row["style"]) == style and row["issues"]:
                     group["issues"].append(f"{row['sku']}: " + ",".join(row["issues"]))
         match = pattern.match(style)
-        if (
+        if not history_only and (
             not match
             or not match["year"].isdigit()
             or int(match["year"]) >= (layout_rules["layout"]["new_year"])
@@ -252,14 +269,20 @@ def inspect_forecast(
             group["issues"].append("catalog_identity_or_labels_conflict")
         if any(not r.get("name") or not r.get("spec") for r in records):
             group["issues"].append("catalog_identity_incomplete")
-        try:
-            window = forecast_window(as_of, [r["labels"] for r in records], rules)
-            group["window"] = {key: str(value) for key, value in window.items()}
-        except ValueError as error:
-            group["issues"].append(str(error))
+        if not history_only:
+            try:
+                window = forecast_window(
+                    as_of, [r["labels"] for r in records], rules, deadline=forecast_deadline
+                )
+                group["window"] = {key: str(value) for key, value in window.items()}
+            except ValueError as error:
+                group["issues"].append(str(error))
         if group["issues"]:
             group["status"] = "needs_review"
             LOG.warning("款式主数据待核对：style=%s issues=%s", style, group["issues"])
+            continue
+        if history_only and not new_history:
+            group["status"] = "disabled"
             continue
         for platform in sales_config["platforms"]:
             pid = platform["id"]
@@ -277,13 +300,27 @@ def inspect_forecast(
                     snapshot,
                     [r for r in requested if r["style"] == style],
                     {metric: col for (p, metric), col in existing_columns.items() if p == pid},
-                    forecast=True,
+                    forecast=not history_only,
                     overwrite=sales_config.get("overwrite", False),
+                    history=history_only or legacy_history,
                 )
                 LOG.info("%s｜%s：%s", style, platform.get("name", pid), item["fill_state"])
                 if item["fill_state"] == "已完整跳过":
                     item.update(status="ready", preserved=True, inputs={})
                     continue
+            if history_only:
+                try:
+                    source = reader.sales(platform, skus, as_of)
+                    item["sources"]["current"] = source
+                    item["inputs"] = {
+                        "current": quantities(
+                            source, skus, absent_is_zero=platform["kind"] == "detail"
+                        )
+                    }
+                    item["status"] = "ready"
+                except (ValueError, RuntimeError) as error:
+                    item["issues"].append(f"current: {error}")
+                continue
             data = {}
             for key, start, stop in (
                 ("current", window["current_start"], window["current_end"]),
@@ -302,6 +339,21 @@ def inspect_forecast(
                         if daily
                         else reader.sales_window(selected, skus, start, stop)
                     )
+                    missing = set(source.get("missing_dates", []))
+                    if (
+                        key == "historical_future"
+                        and not daily
+                        and platform["kind"] == "detail"
+                        and source.get("issues") == ["incomplete_daily_coverage"]
+                        and missing
+                        and missing <= set((zero_shipment_dates or {}).get(pid, []))
+                    ):
+                        source = {
+                            **source,
+                            "original_issues": list(source["issues"]),
+                            "issues": [],
+                            "business_approved_zero_dates": sorted(missing),
+                        }
                     item["sources"][key] = source
                     data[key] = quantities(
                         source, skus, absent_is_zero=not daily and platform["kind"] == "detail"
@@ -331,7 +383,7 @@ def inspect_forecast(
                             item["issues"].append(f"{key}: {error}；{sheet_error}")
                     else:
                         item["issues"].append(f"{key}: {error}")
-            if sales_config.get("incremental") and not sales_config.get("overwrite") and snapshot:
+            if snapshot:
                 future_col = existing_columns.get((pid, "future"))
                 if future_col:
                     header = (
@@ -342,14 +394,13 @@ def inspect_forecast(
                     start, end = window["history_start"], window["history_end"] - timedelta(days=1)
                     period = f"{start:%y}.{start.month}.{start.day}-{end:%y}.{end.month}.{end.day}"
                     has_old = any(
-                        snapshot["cells"].get(f"{future_col}{r['row']}", {}).get("value")
+                        snapshot["cells"].get(f"{future_col}{r['row']}", {}).get("formula")
+                        or snapshot["cells"].get(f"{future_col}{r['row']}", {}).get("value")
                         not in (None, "")
                         for r in requested or []
                     )
-                    if (
-                        has_old
-                        and re.search(r"\d{2}\.\d+\.\d+-", str(header))
-                        and period not in str(header)
+                    if has_old and period not in re.findall(
+                        r"\d{2}\.\d+\.\d+-\d{2}\.\d+\.\d+", normalize_text(header)
                     ):
                         item["history_conflicts"] = [f"后续周期表头与基准日不一致：{header}"]
             item["inputs"] = data

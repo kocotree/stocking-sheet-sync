@@ -151,9 +151,16 @@ def build_forecast_values(
     issues = list(checked["issues"])
     entries, operations, totals = [], [], defaultdict(int)
     skipped = []
-    metrics = [*INPUT_METRICS] if history else []
+    legacy_metrics = [*INPUT_METRICS] if history else []
     if forecast:
-        metrics.append("forecast")
+        legacy_metrics.append("forecast")
+    metric_by_style = {
+        g["style"]: (["sales"] if g["history_enabled"] else [])
+        if g.get("history_only")
+        else legacy_metrics
+        for g in report["groups"]
+    }
+    metrics = list(dict.fromkeys(m for scope in metric_by_style.values() for m in scope))
     expected_platforms = {
         p["id"]
         for p in config["platforms"]
@@ -161,7 +168,12 @@ def build_forecast_values(
     }
     for group in report["groups"]:
         actual = [p["platform"] for p in group["platforms"]]
-        if len(actual) != len(expected_platforms) or set(actual) != expected_platforms:
+        expected = (
+            set()
+            if group.get("history_only") and not group["history_enabled"]
+            else expected_platforms
+        )
+        if len(actual) != len(expected) or set(actual) != expected:
             issues.append({"reason": "platform_results_incomplete", "style": group["style"]})
     for row in checked["rows"]:
         group = groups.get(row["style"])
@@ -171,7 +183,7 @@ def build_forecast_values(
             pid = platform["platform"]
             if pid not in expected_platforms or platform.get("preserved"):
                 continue
-            for metric in metrics:
+            for metric in metric_by_style[row["style"]]:
                 col = fields[(pid, metric)]
                 address = f"{col}{row['row']}"
                 if (
@@ -329,13 +341,15 @@ def build_forecast_values(
                     continue
                 pid = platform["platform"]
                 for metric, key in INPUT_METRICS.items():
+                    if group.get("history_only") and metric != "sales":
+                        continue
                     reasons = []
                     if key not in platform.get("inputs", {}):
-                        if history:
+                        if history or group.get("history_only"):
                             reasons = [
                                 i for i in platform.get("issues", []) if i.startswith(key + ":")
                             ] or ["历史来源缺失"]
-                    elif config.get("incremental"):
+                    else:
                         for row in checked["rows"]:
                             if row["style"] != group["style"]:
                                 continue
@@ -346,7 +360,7 @@ def build_forecast_values(
                             if cell.get("formula") or (
                                 value not in (None, "")
                                 and value != quantity
-                                and not config.get("overwrite")
+                                and not (config.get("overwrite") and history)
                             ):
                                 reasons.append(
                                     f"历史数据不一致（{address}：表内{value}，来源{quantity}）"
@@ -354,7 +368,7 @@ def build_forecast_values(
                     if reasons:
                         scope_blocked[(group["style"], pid, metric)] = reasons
                 if platform.get("history_conflicts"):
-                    scope_blocked[(group["style"], pid, "forecast")] = platform["history_conflicts"]
+                    scope_blocked[(group["style"], pid, "future")] = platform["history_conflicts"]
         result = isolate_scopes(result, snapshot, blocked=scope_blocked, metric_scoped=True)
     supplement_demand_totals(
         result,
@@ -366,5 +380,10 @@ def build_forecast_values(
         },
         [r["row"] for r in checked["rows"]],
     )
-    supplement_row_summaries(result, snapshot, config, [r["row"] for r in checked["rows"]])
+    supplement_row_summaries(
+        result,
+        snapshot,
+        config,
+        [r["row"] for r in checked["rows"] if metric_by_style[r["style"]]],
+    )
     return result

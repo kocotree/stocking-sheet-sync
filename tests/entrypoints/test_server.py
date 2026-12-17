@@ -12,7 +12,7 @@ def test_server_accepts_webhook_while_consumer_is_busy_and_stops(tmp_path, monke
     queue = Mock()
     queue.enqueue.return_value = "1-0"
     monkeypatch.setattr(server, "load_config", lambda: config)
-    monkeypatch.setattr(server, "TaskQueue", lambda _: queue)
+    monkeypatch.setattr(server, "Inbox", lambda _: queue)
     handlers = {}
 
     def register(sig, handler):
@@ -23,7 +23,7 @@ def test_server_accepts_webhook_while_consumer_is_busy_and_stops(tmp_path, monke
     monkeypatch.setattr(server.signal, "signal", register)
     ready, done = Event(), Event()
 
-    def consume(config, stop):
+    def consume(config, stop, wake):
         ready.set()
         stop.wait(5)
         done.set()
@@ -49,17 +49,17 @@ def test_server_accepts_webhook_while_consumer_is_busy_and_stops(tmp_path, monke
     assert server.run([]) == 0
     assert done.is_set()
     http.close.assert_called_once()
-    queue.close.assert_called_once()
+    queue.wake.set.assert_called_once()
     assert all(value is None for value in handlers.values())
 
 
 def test_bind_failure_does_not_start_background_consumer(tmp_path, monkeypatch):
     queue, consume = Mock(), Mock()
     monkeypatch.setattr(server, "load_config", lambda: make_config(tmp_path))
-    monkeypatch.setattr(server, "TaskQueue", lambda _: queue)
+    monkeypatch.setattr(server, "Inbox", lambda _: queue)
     monkeypatch.setattr(server, "consume", consume)
     monkeypatch.setattr(server, "create_server", Mock(side_effect=OSError("端口被占用")))
     with pytest.raises(OSError):
         server.run([])
     consume.assert_not_called()
-    queue.close.assert_called_once()
+    queue.wake.set.assert_called_once()

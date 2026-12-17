@@ -274,6 +274,22 @@ class CompanyReader:
         LOG.info("全公司来源选择：%s", "ADS与京东近30天汇总" if rolling else "DWD与京东每日出库")
         query = self.summary_window if rolling else self.detail_window
         company_rows = {row["sku"]: row for row in query(skus, start, stop)}
+        if rolling and all(
+            row["issues"] == ["公司ADS近30天快照缺失"] for row in company_rows.values()
+        ):
+            source = self.config["summary"]
+            field = identifier(source["fields"]["date"])
+            present = self.reader._read(
+                f"SELECT 1 AS present FROM {identifier(source['table'])} "
+                f"WHERE {field} >= %s AND {field} < %s LIMIT 1",
+                (str(stop - timedelta(days=1)), str(stop)),
+            )
+            if not present:
+                LOG.info("公司ADS整日快照缺失，按相同周期回查公司及京东出库明细")
+                return [
+                    {**row, "fallback_reason": "company_summary_day_missing"}
+                    for row in self.window(skus, start, stop, mode="period")
+                ]
         jd_source = self.jd_source if rolling else {**self.jd_source, "rolling_fields": {}}
         jd_report = self.reader.daily_window(jd_source, skus, start, stop)
         jd = defaultdict(list)

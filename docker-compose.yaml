@@ -1,27 +1,5 @@
-services:
-  stocking-sheet-sync:
-    image: ghcr.io/ranjingya/stocking-sheet-sync:latest
-    container_name: stocking-sheet-sync
-    restart: unless-stopped
-    stop_grace_period: 330s
-    user: "1002:1002"
-    labels:
-      traefik.enable: "true"
-      traefik.docker.network: traefik-network
-      traefik.http.routers.stocking-sheet-sync.rule: "Host(`stock-sync.kktree.cn`)"
-      traefik.http.routers.stocking-sheet-sync.entrypoints: websecure
-      traefik.http.routers.stocking-sheet-sync.tls: "true"
-      traefik.http.routers.stocking-sheet-sync.tls.certresolver: myresolver
-      traefik.http.services.stocking-sheet-sync.loadbalancer.server.port: 5000
-    env_file:
-      - .env
-    volumes:
-      - /home/yatui/stocking-sheet-sync/config:/app/config:ro
-      - /home/yatui/stocking-sheet-sync/artifacts:/app/artifacts
-      - /home/yatui/stocking-sheet-sync/logs:/app/logs
-    networks:
-      - traefik-network
-
-networks:
-  traefik-network:
-    external: true
+# 默认命令也使用平台配置，避免启动旧机镜像或另一套消费者。
+name: stock-sync
+include:
+  - path: compose.platform.yaml
+    env_file: release.env

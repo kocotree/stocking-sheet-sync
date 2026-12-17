@@ -166,9 +166,11 @@ def plan_market_layout(
             )
     categories = {r["category"] for r in style_rows}
     category = next(iter(categories)) if len(categories) == 1 else "mixed"
+    supported = category in {"new", "legacy"} or (recent_only and categories == {"new", "legacy"})
+    template = "legacy" if category == "mixed" else category
     if not style_rows:
         issues.append({"reason": "no_product_rows"})
-    elif category not in {"new", "legacy"}:
+    elif not supported:
         issues.append(
             {"reason": "style_classification_unresolved", "categories": sorted(categories)}
         )
@@ -257,8 +259,8 @@ def plan_market_layout(
         else:
             mapped[key] = item
 
-    if category in {"new", "legacy"}:
-        if forecast and category != "legacy":
+    if supported:
+        if forecast and template != "legacy":
             issues.append({"reason": "forecast_requires_legacy_styles"})
         company = mapped.get(("company", "sales"))
         if company or rules.get("company_source", {}).get("automatic"):
@@ -278,11 +280,11 @@ def plan_market_layout(
             )
         for pid in rules["layout"]["platform_order"]:
             titles = rules["platforms"][pid]
-            metrics = titles.get(f"{category}_metrics", rules["layout"][f"{category}_metrics"])
+            metrics = titles.get(f"{template}_metrics", rules["layout"][f"{template}_metrics"])
             periods = {
                 v["period"] for (p, m), v in mapped.items() if p == pid and m in HISTORY_METRICS
             }
-            if recent_only and category == "legacy":
+            if recent_only and template == "legacy":
                 metrics = [m for m in metrics if m not in HISTORY_METRICS or (pid, m) in mapped]
             extended = {"previous", "future", "forecast"}
             if forecast:
@@ -325,9 +327,12 @@ def plan_market_layout(
                     else titles[metric]
                 )
                 if metric == "future":
-                    title = rules["forecast"].get("future_headers", {}).get(pid) or (
-                        source["header"] if source else title
-                    )
+                    if source and source["filled_product_cells"]:
+                        title = source["header"]
+                    else:
+                        title = rules["forecast"].get("future_headers", {}).get(pid) or (
+                            source["header"] if source else title
+                        )
                 if metric in HISTORY_METRICS:
                     title = (
                         source["header"]
@@ -472,8 +477,8 @@ def build_update(snapshot: dict, config: dict, rules: dict, *, forecast: bool = 
     返回值：结构预览、服务端操作、原列到新列映射及新增列位置。
     """
     report = plan_market_layout(snapshot, config, rules, recent_only=True, forecast=forecast)
-    if report["category"] not in {"new", "legacy"} or report["issues"]:
-        raise ValueError("实际执行仅支持结构明确的新品或老品，请先查看结构预览")
+    if report["issues"]:
+        raise ValueError("实际执行仅支持结构明确的表格，请先查看结构预览")
     if any(o["action"] == "move_market_column" for o in report["operations"]):
         raise ValueError("平台顺序需要调整，请先核对；补列命令不移动现有平台列")
     if any(f["metric"] == "demand" and not f["source_column"] for f in report["target_fields"]):

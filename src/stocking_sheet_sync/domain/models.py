@@ -93,6 +93,9 @@ class FillState:
     notification_details: dict[str, Any] = field(default_factory=dict)
     history_status: str = ""
     forecast_status: str = ""
+    forecast_deadline: str = ""
+    sheet_id: str = ""
+    zero_shipment_dates: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

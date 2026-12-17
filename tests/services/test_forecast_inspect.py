@@ -54,6 +54,19 @@ def fake_reader():
     return reader
 
 
+def test_confirmed_deadline_controls_the_date_of_last_years_history():
+    result = inspect_forecast(
+        fake_reader(), ["KQ25001"], date(2026, 12, 10), *config(),
+        forecast_deadline=date(2027, 9, 30),
+    )
+    window = result["groups"][0]["window"]
+    assert window["deadline"] == "2027-09-30"
+    assert window["history_start"] == "2025-12-10"
+    assert window["history_end"] == "2026-10-01"
+    assert window["current_start"] == "2026-11-10"
+    assert window["current_end"] == "2026-12-10"
+
+
 def test_read_only_trial_partitions_platforms_and_preserves_evidence(tmp_path):
     reader = fake_reader()
     result = inspect_forecast(reader, ["KQ25001"], date(2026, 9, 12), *config())

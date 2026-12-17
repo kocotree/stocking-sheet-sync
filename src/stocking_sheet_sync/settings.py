@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values, load_dotenv
+from psycopg.conninfo import conninfo_to_dict
 
 from stocking_sheet_sync.domain.products import (
     normalize_text,
@@ -38,13 +39,14 @@ class AppConfig:
     notify_open_ids: tuple[str, ...]
     failure_notify_open_ids: tuple[str, ...]
     lock_ttl_seconds: int
-    redis_url: str
-    redis_key_prefix: str
+    state_database_url: str = dataclass_field(repr=False)
+    state_prefix: str
     request_timeout_seconds: float
     max_retries: int
     log_level: str
     public_base_url: str
     webhook_secret: str
+    monitor_open_id: str = ""
     queue_max_attempts: int = 3
     queue_retry_delay_seconds: int = 10
     queue_result_ttl_seconds: int = 604800
@@ -57,6 +59,10 @@ class AppConfig:
     fill_forecast_enabled: bool = False
     fill_report_dir: str = "artifacts/fill"
     backup_folder_token: str = ""
+    forecast_deadlines: dict[str, str] = dataclass_field(default_factory=dict)
+    sheet_ids: dict[str, str] = dataclass_field(default_factory=dict)
+    forecast_as_of: dict[str, str] = dataclass_field(default_factory=dict)
+    zero_shipment_dates: dict[str, dict[str, list[str]]] = dataclass_field(default_factory=dict)
 
 
 def load_config(
@@ -87,7 +93,6 @@ def load_config(
     source = _table(document, "source")
     target = _table(document, "target")
     notifications = _table(document, "notifications")
-    redis = _table(document, "redis")
     runtime = _table(document, "runtime")
     web = _table(document, "web")
 
@@ -123,11 +128,18 @@ def load_config(
         base_table_id=_required_text(source, "table_id", "source.table_id"),
         link_field_name=_text(source.get("link_field_name", "下单表格")) or "下单表格",
         required_fields=required_fields,
+        forecast_deadlines=_parse_forecast_deadlines(source.get("forecast_deadlines", {})),
+        sheet_ids=_parse_record_sheet_ids(source.get("sheet_ids", {})),
+        forecast_as_of=_parse_forecast_deadlines(
+            source.get("forecast_as_of", {}), field_name="source.forecast_as_of"
+        ),
+        zero_shipment_dates=_parse_zero_shipment_dates(source.get("zero_shipment_dates", {})),
         target_folder_token=_required_text(target, "folder_token", "target.folder_token"),
         copy_name_prefix=_text(target.get("copy_name_prefix", "市场部-")),
         backup_folder_token=_required_text(
             target, "backup_folder_token", "target.backup_folder_token"
         ),
+        monitor_open_id=_text(notifications.get("monitor_open_id", "")),
         notify_open_ids=_parse_open_ids(
             notifications.get("open_ids", []),
             "notifications.open_ids",
@@ -139,8 +151,8 @@ def load_config(
         lock_ttl_seconds=_positive_int(
             runtime.get("lock_ttl_seconds", 300), "runtime.lock_ttl_seconds"
         ),
-        redis_url=(environment.get("REDIS_URL", "").strip() or "redis://localhost:6379/0"),
-        redis_key_prefix=_parse_key_prefix(redis.get("key_prefix")),
+        state_database_url=_state_url(environment),
+        state_prefix=_state_prefix(document),
         request_timeout_seconds=_positive_float(
             runtime.get("request_timeout_seconds", 15), "runtime.request_timeout_seconds"
         ),
@@ -242,13 +254,69 @@ def _positive_int(value: object, field_name: str) -> int:
     return int(parsed)
 
 
+def _parse_record_sheet_ids(value: object) -> dict[str, str]:
+    """只接受明确配置的源记录与页签ID，不按页签名字猜测。"""
+    if not isinstance(value, dict) or any(
+        not isinstance(record, str)
+        or not re.fullmatch(r"rec[A-Za-z0-9_]+", record)
+        or not isinstance(sheet, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", sheet)
+        for record, sheet in value.items()
+    ):
+        raise ValueError("source.sheet_ids 必须是记录ID与有效页签ID的映射")
+    return dict(value)
+
+
+def _parse_forecast_deadlines(
+    value: object, *, field_name: str = "source.forecast_deadlines"
+) -> dict[str, str]:
+    """校验按源记录配置的已确认日期；未配置的记录保持原规则。"""
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} 必须是记录ID与日期的映射")
+    for record_id, deadline in value.items():
+        if (
+            not isinstance(record_id, str)
+            or not re.fullmatch(r"rec[A-Za-z0-9_]+", record_id)
+            or not isinstance(deadline, str)
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline)
+        ):
+            raise ValueError(f"{field_name} 必须使用记录ID和YYYY-MM-DD日期")
+        try:
+            date.fromisoformat(deadline)
+        except ValueError:
+            raise ValueError(f"{field_name} 中存在无效日期") from None
+    return dict(value)
+
+
+def _parse_zero_shipment_dates(value: object) -> dict[str, dict[str, list[str]]]:
+    """只允许按记录、出库明细平台和明确日期配置已确认的零出库例外。"""
+    name = "source.zero_shipment_dates"
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} 必须是记录ID与平台日期的映射")
+    result = {}
+    for record, platforms in value.items():
+        _parse_forecast_deadlines({record: "2000-01-01"}, field_name=name)
+        if not isinstance(platforms, dict):
+            raise ValueError(f"{name} 的记录配置必须是平台日期映射")
+        result[record] = {}
+        for platform, dates in platforms.items():
+            if platform not in {"pdd", "vip", "jd_pop", "tmall_supermarket"}:
+                raise ValueError(f"{name} 不支持该平台")
+            if not isinstance(dates, list):
+                raise ValueError(f"{name} 的日期必须是数组")
+            for day in dates:
+                _parse_forecast_deadlines({record: day}, field_name=name)
+            result[record][platform] = sorted(set(dates))
+    return result
+
+
 def _parse_open_ids(value: object, field_name: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError(f"{field_name} 必须是字符串数组")
     open_ids = tuple(dict.fromkeys(item.strip() for item in value if item.strip()))
-    invalid = [item for item in open_ids if not re.fullmatch(r"ou_[A-Za-z0-9_-]+", item)]
+    invalid = [item for item in open_ids if not re.fullmatch(r"o[un]_[A-Za-z0-9_-]+", item)]
     if invalid:
-        raise ValueError(f"{field_name} 中存在格式错误的 open_id：{', '.join(invalid)}")
+        raise ValueError(f"{field_name} 中存在格式错误的 open_id 或 union_id：{', '.join(invalid)}")
     return open_ids
 
 
@@ -259,13 +327,56 @@ def _parse_log_level(value: object) -> str:
     return level
 
 
-def _parse_key_prefix(value: object) -> str:
+@dataclass(frozen=True, slots=True)
+class StateConfig:
+    state_database_url: str = dataclass_field(repr=False)
+    state_prefix: str
+
+
+def _platform_url(env, name, database, port, role):
+    url = _require_env(env, name)
+    try:
+        info = conninfo_to_dict(url)
+    except Exception:
+        raise ValueError(f"{name} 格式错误") from None
+    if (info.get("dbname"), info.get("port"), info.get("user")) != (database, port, role) or (
+        not info.get("host") or info.get("options")
+    ):
+        raise ValueError(f"{name} 库名、端口、用户或连接参数不符合平台配置")
+    return url
+
+
+def _state_url(env, *, migration=False):
+    if env.get("STOCK_SYNC_PLATFORM") != "1":
+        return env.get("STATE_DATABASE_URL", "").strip()
+    if migration:
+        return _platform_url(
+            env,
+            "MIGRATION_DATABASE_URL",
+            "stocking_sheet_sync",
+            "5432",
+            "stocking_sheet_sync_migrator",
+        )
+    return _platform_url(
+        env, "DATABASE_URL", "stocking_sheet_sync", "6432", "stocking_sheet_sync_app"
+    )
+
+
+def load_state_config(*, migration=False) -> StateConfig:
+    """离线工具只需要应用数据库环境变量和当前目录下的业务命名空间。"""
+    document = _read_toml(Path("config/config.toml"))
+    return StateConfig(_state_url(os.environ, migration=migration), _state_prefix(document))
+
+
+def _state_prefix(document) -> str:
+    state = _table(document, "state" if "state" in document else "redis")
+    value = state.get("key_prefix")
     prefix = _optional_text(value)
     if not prefix:
-        raise ValueError("配置项不能为空：redis.key_prefix")
+        raise ValueError("配置项不能为空：state.key_prefix")
     prefix = prefix.rstrip(":")
     if not prefix:
-        raise ValueError("redis.key_prefix 不能只包含冒号")
+        raise ValueError("state.key_prefix 不能只包含冒号")
     return prefix
 
 
@@ -420,6 +531,8 @@ class WarehouseSettings:
 
 @dataclass(frozen=True)
 class PostgresSettings(WarehouseSettings):
+    platform_url: str = dataclass_field(default="", repr=False)
+
     @classmethod
     def load(cls, env_file: Path | None = None, env: Mapping[str, str] | None = None):
         """
@@ -437,6 +550,23 @@ class PostgresSettings(WarehouseSettings):
             **(dotenv_values(selected_file) if selected_file.is_file() else {}),
             **(os.environ if env is None else env),
         }
+        if values.get("STOCK_SYNC_PLATFORM") == "1":
+            url = _platform_url(
+                values,
+                "DATABASE_URL_DATA_WAREHOUSE_RPA",
+                "data_warehouse_rpa",
+                "6432",
+                "data_warehouse_rpa_app",
+            )
+            info = conninfo_to_dict(url)
+            return cls(
+                info["host"],
+                int(info["port"]),
+                info["dbname"],
+                info["user"],
+                info["password"],
+                platform_url=url,
+            )
         required = ("PG_HOST", "RPA_PG_DB_NAME", "PG_USER", "PG_PASSWORD")
         if any(not values.get(name) for name in required):
             raise ValueError("源 PostgreSQL 连接配置不完整，请填写 PG_* 和 RPA_PG_DB_NAME 参数")

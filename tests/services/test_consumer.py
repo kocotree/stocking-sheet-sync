@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from threading import Event
 from unittest.mock import Mock
 
@@ -12,8 +13,9 @@ def test_worker_releases_resources_on_shutdown_or_failure(tmp_path, monkeypatch,
     config = make_config(tmp_path)
     queue, owner, lease = Mock(), Mock(), Mock()
     owner.acquire_run_lock.return_value = "owned-token"
-    monkeypatch.setattr(worker, "TaskQueue", lambda _: queue)
-    monkeypatch.setattr(worker, "RedisStateStore", lambda *args, **kwargs: owner)
+    monkeypatch.setattr(worker, "database", lambda _: nullcontext(Mock()))
+    monkeypatch.setattr(worker, "TaskQueue", lambda *args: queue)
+    monkeypatch.setattr(worker, "RunLock", lambda *args, **kwargs: owner)
     monkeypatch.setattr(worker, "RunLease", lambda *args: lease)
     stop = Event()
     build = Mock()
@@ -33,17 +35,15 @@ def test_worker_releases_resources_on_shutdown_or_failure(tmp_path, monkeypatch,
     monkeypatch.setattr(worker, "process_one", process)
     if failure:
         with pytest.raises((ConnectionError, RuntimeError)):
-            worker.consume_session(config, stop)
+            worker.consume_session(config, stop, Event())
     else:
-        worker.consume_session(config, stop)
+        worker.consume_session(config, stop, Event())
     if failure:
         process.assert_not_called()
     else:
         process.assert_called_once()
     lease.close.assert_called_once()
     owner.release_run_lock.assert_called_once_with("owned-token")
-    owner.close.assert_called_once()
-    queue.close.assert_called_once()
 
 
 def test_consumer_recovers_after_connection_failure(tmp_path, monkeypatch):
@@ -53,12 +53,12 @@ def test_consumer_recovers_after_connection_failure(tmp_path, monkeypatch):
     config = replace(config, queue_retry_delay_seconds=0)
     attempts = []
 
-    def session(config, event):
+    def session(config, event, wake):
         attempts.append(1)
         if len(attempts) == 1:
             raise ConnectionError("连接中断")
         event.set()
 
     monkeypatch.setattr(worker, "consume_session", session)
-    worker.consume(config, stop)
+    worker.consume(config, stop, Event())
     assert len(attempts) == 2

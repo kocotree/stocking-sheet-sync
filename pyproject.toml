@@ -11,7 +11,6 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "pymysql>=1.1,<2",
     "python-dotenv>=1.1.1,<2",
-    "redis>=6.4.0,<7",
     "waitress>=3.0,<4",
 ]
 

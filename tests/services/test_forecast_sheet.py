@@ -52,6 +52,125 @@ def filled(prepared, update):
     return after
 
 
+@pytest.mark.parametrize(
+    "old_history,new_history,deadline,legacy_forecast",
+    [
+        (True, True, "2027-01-31", True),
+        (True, False, "2027-01-31", True),
+        (False, True, "2027-01-31", True),
+        (True, True, "", True),
+        (True, True, "", False),
+    ],
+)
+def test_mixed_sheet_fills_only_each_styles_applicable_history(
+    tmp_path, monkeypatch, old_history, new_history, deadline, legacy_forecast
+):
+    before, reader, _, _, _ = setup_sheet()
+    before["cells"]["A6"]["value"] = " KQ26001 "
+    before["cells"]["K3"] = {"value": "需求汇总"}
+    before["cells"]["K4"] = {"formula": "=100", "value": 100}
+    before["cells"]["K6"] = {"value": 25}
+    reader.styles.return_value[1]["style"] = "KQ26001"
+    initial_window = reader.daily_window.side_effect
+
+    def window(source, skus, start, stop):
+        result = initial_window(source, skus, start, stop)
+        if (stop - start).days == 30 and start.year == 2025:
+            result["rows"][0]["quantity"] = 30
+        return result
+
+    reader.daily_window.side_effect = window
+    reader.sales_window.side_effect = window
+    reader.sales.side_effect = lambda source, skus, as_of: {
+        "platform": source["id"],
+        "issues": [],
+        "rows": [{"sku": sku, "quantity": 7, "status": "matched"} for sku in skus],
+    }
+    reader.reset_mock()
+    filler = ForecastFiller(
+        object(),
+        history=old_history,
+        legacy_forecast=legacy_forecast,
+        new_history=new_history,
+        config_path=Path("config/config.example.toml"),
+        reader_factory=lambda: reader,
+    )
+    monkeypatch.setattr(filler, "company_window", lambda *a: None)
+
+    def choose_sheet(*args):
+        if not deadline:
+            raise AssertionError("显式页签不得进入有歧义的自动选择")
+        return "test"
+
+    monkeypatch.setattr(filler, "find_sheet", choose_sheet)
+    snapshot = before
+    monkeypatch.setattr(
+        "stocking_sheet_sync.services.fill.read_sheet", lambda *a, **k: deepcopy(snapshot)
+    )
+
+    def apply(token, sheet, layout, revision, **kwargs):
+        nonlocal snapshot
+        snapshot = project_layout(before, layout, config(), rules())
+        return {}
+
+    def write(token, sheet, operations, **kwargs):
+        from openpyxl.utils.cell import range_boundaries
+
+        from stocking_sheet_sync.domain.products import column_name
+
+        for operation in operations:
+            left, top, _, _ = range_boundaries(operation["range"].split("!")[1])
+            for row_offset, values in enumerate(operation["values"]):
+                for col_offset, value in enumerate(values):
+                    assert isinstance(value, int)
+                    snapshot["cells"][f"{column_name(left + col_offset)}{top + row_offset}"][
+                        "value"
+                    ] = value
+        return {}
+
+    monkeypatch.setattr("stocking_sheet_sync.services.fill.apply_update", apply)
+    monkeypatch.setattr("stocking_sheet_sync.services.fill.write_sales_ranges", write)
+    copy = CopyState("r", "s", "name", "url", "record", "copied", target_token="test-token")
+    claim = FillState(
+        "r",
+        "s",
+        "test-token",
+        "2026-09-12",
+        "attempt",
+        report_path=str(tmp_path),
+        forecast_deadline=deadline,
+        sheet_id="test",
+    )
+    result = filler(copy, claim)
+    assert result["status"] == "completed", result
+    plan = plan_market_layout(
+        snapshot, config(), rules(), recent_only=True, forecast=legacy_forecast
+    )
+    columns = {
+        f["metric"]: f["target_column"] for f in plan["target_fields"] if f["platform"] == "jd_self"
+    }
+    if not legacy_forecast:
+        assert snapshot["cells"][columns["sales"] + "4"].get("value") == 7
+        assert snapshot["cells"][columns["sales"] + "6"].get("value") == 7
+        assert not reader.daily_window.called
+        return
+    for metric, quantity in {"sales": 40, "previous": 30, "future": 100}.items():
+        assert snapshot["cells"][columns[metric] + "4"].get("value") == (
+            quantity if old_history else None
+        )
+    assert snapshot["cells"][columns["forecast"] + "4"]["value"] > 0
+    assert snapshot["cells"][columns["sales"] + "6"].get("value") == (7 if new_history else None)
+    assert all(
+        not snapshot["cells"][columns[metric] + "6"]
+        for metric in ("previous", "future", "forecast")
+    )
+    assert snapshot["cells"]["E4"] == before["cells"]["E4"]
+    assert snapshot["cells"]["AE4"] == before["cells"]["K4"]
+    assert snapshot["cells"]["AE6"] == before["cells"]["K6"]
+    assert result["notification_details"]["history"]["status"] == "completed"
+    assert result["notification_details"]["forecast"]["status"] == "completed"
+
+
 def test_layout_inserts_formula_fields_preserves_manual_and_repeat():
     before, _, _, layout, prepared = setup_sheet()
     assert len(layout["inserted_columns"]) == 20
@@ -240,6 +359,97 @@ def test_existing_history_mismatch_blocks_its_platform_with_cell_detail():
     assert "vip" in {s["platform"] for s in update["blocked_scopes"]}
     details = summarize_platform_fill(update, config(), history=True, report=report)
     assert any(target in reason and "表内99" in reason for reason in details["history"]["reasons"])
+
+
+@pytest.mark.parametrize("metric", ["sales", "previous", "future"])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_forecast_only_checks_existing_history_in_automatic_mode(metric, overwrite):
+    _, _, report, _, prepared = setup_sheet()
+    fields = {
+        (f["platform"], f["metric"]): f["target_column"]
+        for f in plan_market_layout(prepared, config(), rules(), recent_only=True, forecast=True)[
+            "target_fields"
+        ]
+    }
+    prepared["cells"][fields["vip", metric] + "4"] = {"value": 999}
+    update = build_forecast_values(
+        prepared,
+        report,
+        {**config(), "overwrite": overwrite},
+        rules(),
+        history=False,
+        forecast=True,
+        partial=True,
+    )
+    assert not any(e["platform"] == "vip:forecast" for e in update["entries"])
+    assert any(s["platform"] == "vip" and s["metric"] == metric for s in update["blocked_scopes"])
+    assert any(e["platform"] == "pdd:forecast" for e in update["entries"])
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_populated_future_header_retains_its_original_period(overwrite):
+    _, _, report, _, prepared = setup_sheet()
+    prepared["cells"]["H3"] = {"value": "唯品25.9.11-26.1.31"}
+    prepared["cells"]["H4"] = {"value": 999}
+    dated = dated_forecast_rules(rules(), report)
+    layout = build_update(prepared, {**config(), "overwrite": overwrite}, dated, forecast=True)
+    projected = project_layout(prepared, layout, config(), dated)
+    assert projected["cells"]["H3"]["value"] == "唯品25.9.11-26.1.31"
+    assert projected["cells"]["H4"]["value"] == 999
+
+
+def test_automatic_period_conflict_blocks_future_history_and_prediction():
+    _, reader, _, _, prepared = setup_sheet()
+    prepared["cells"]["H3"] = {"value": "唯品25.9.11-26.1.31"}
+    prepared["cells"]["H4"] = {"value": 100}
+    cfg, sources, forecast_rules, layout_rules = all_config()
+    report = inspect_forecast(
+        reader,
+        ["KQ25001"],
+        date(2026, 9, 12),
+        cfg,
+        sources,
+        forecast_rules,
+        layout_rules,
+        requested_rows=inspect_sheet(prepared, cfg)["rows"],
+        snapshot=prepared,
+    )
+    vip = next(p for p in report["groups"][0]["platforms"] if p["platform"] == "vip")
+    assert vip.get("history_conflicts")
+    update = build_forecast_values(
+        prepared, report, cfg, layout_rules, history=True, forecast=True, partial=True
+    )
+    assert not any(e["platform"] in {"vip:future", "vip:forecast"} for e in update["entries"])
+    assert any(e["platform"] == "pdd:forecast" for e in update["entries"])
+
+
+@pytest.mark.parametrize(
+    "header,conflict",
+    [
+        ("唯品25.3.4-25.9.30", True),
+        ("唯品25.3.4-25.9.30、25.3.4-25.9.3", False),
+        ("唯品会去年对应后续周期", True),
+    ],
+)
+def test_future_period_match_requires_the_entire_end_day(header, conflict):
+    _, reader, _, _, prepared = setup_sheet()
+    prepared["cells"]["H3"] = {"value": header}
+    prepared["cells"]["H4"] = {"value": 100}
+    cfg, sources, forecast_rules, layout_rules = all_config()
+    report = inspect_forecast(
+        reader,
+        ["KQ25001"],
+        date(2026, 3, 4),
+        cfg,
+        sources,
+        forecast_rules,
+        layout_rules,
+        requested_rows=inspect_sheet(prepared, cfg)["rows"],
+        snapshot=prepared,
+        forecast_deadline=date(2026, 9, 3),
+    )
+    vip = next(p for p in report["groups"][0]["platforms"] if p["platform"] == "vip")
+    assert bool(vip.get("history_conflicts")) is conflict
 
 
 def test_history_only_does_not_require_available_forecast():

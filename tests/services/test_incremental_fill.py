@@ -27,7 +27,12 @@ def scenario():
             "target_fields"
         ]
     }
-    for (_pid, metric), col in fields.items():
+    for (pid, metric), col in fields.items():
+        if metric == "future":
+            # This fixture represents a previously verified fill, whose period is known.
+            snapshot["cells"][f"{col}3"] = {
+                "value": layout["platforms"][pid]["future_prefix"] + "25.9.12-26.1.31"
+            }
         if metric != "demand":
             snapshot["cells"][f"{col}6"] = {}
     reader.reset_mock()

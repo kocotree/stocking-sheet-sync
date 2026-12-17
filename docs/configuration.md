@@ -9,7 +9,11 @@
 | `FEISHU_DATA_APP_ID`、`FEISHU_DATA_APP_SECRET` | 读取多维表、复制与填充表格的数据应用 |
 | `FEISHU_MESSAGE_APP_ID`、`FEISHU_MESSAGE_APP_SECRET` | 发送通知的消息应用 |
 | `WEBHOOK_SECRET` | Webhook Bearer认证 |
-| `REDIS_URL` | Redis连接 |
+| `STATE_DATABASE_URL` | 非平台环境的独立应用库，禁止复用京东源 |
+| `STOCK_SYNC_PLATFORM=1` | 由平台 Compose 设置。以下三个连接只读平台配置，缺失时拒绝回退到旧凭据 |
+| `DATABASE_URL` | 状态库运行角色，6432 事务池，含 verify 验收 |
+| `MIGRATION_DATABASE_URL` | 仅迁移工具使用，5432 直连，业务容器覆盖为空 |
+| `DATABASE_URL_DATA_WAREHOUSE_RPA` | 京东只读事务，6432，仅当前和归档明细两表，平台模式取代 PG_* |
 | `WAREHOUSE_HOST`、`WAREHOUSE_PORT`、`WAREHOUSE_DATABASE` | 数仓地址、端口和库名 |
 | `WAREHOUSE_USER`、`WAREHOUSE_PASSWORD` | 数仓只读凭证 |
 | `WAREHOUSE_CONNECT_TIMEOUT`、`WAREHOUSE_READ_TIMEOUT` | 数仓连接和读取超时 |
@@ -43,7 +47,7 @@
 | `source` | 多维表、表格链接字段、触发记录筛选条件 |
 | `target` | 备份目录、交付目录、命名前缀 |
 | `notifications` | 成功与失败通知接收人 |
-| `redis` | 去重命名空间 |
+| `state` | key_prefix 沿用旧去重命名空间 |
 | `web` | 对外HTTPS地址 |
 | `runtime` | 超时、重试、锁、日志与临时文件策略 |
 
@@ -70,7 +74,7 @@
 | `queue_retry_delay_seconds` | 10 | 执行失败或锁忙后的等待秒数 |
 | `queue_result_ttl_seconds` | 604800 | 已结束任务结果保留秒数，默认7天 |
 
-排队和执行中的任务没有过期时间；业务去重记录永久保存。HTTP服务与后台线程共用已有Redis和配置，在同一进程内运行。
+排队和执行中的任务没有过期时间；业务去重记录永久保存。HTTP服务与后台线程共用独立状态库和配置，在同一进程内运行。
 
 ## 文件目录与清理
 
@@ -88,15 +92,15 @@ temp_max_files = 100
 temp_max_bytes = 1073741824
 ```
 
-验证通过且交付完成后，立即删除本次批次临时目录。失败或降级时保留现场。每次任务结束后，对剩余Excel、JSON、CSV等文件执行容量清理；按修改时间从旧到新删除，直到同时满足100个文件和1 GiB上限。不跟随符号链接，不删除飞书备份或Redis状态。被清理的本地报告不能继续作为审阅证据。独立诊断命令指定的其他输出目录由使用者管理。
+验证通过且交付完成后，立即删除本次批次临时目录。失败或降级时保留现场。每次任务结束后，对剩余Excel、JSON、CSV等文件执行容量清理；按修改时间从旧到新删除，直到同时满足100个文件和1 GiB上限。不跟随符号链接，不删除飞书备份或应用状态库状态。被清理的本地报告不能继续作为审阅证据。独立诊断命令指定的其他输出目录由使用者管理。
 
 ## Docker目录映射
 
 ```yaml
 volumes:
-  - /home/yatui/stocking-sheet-sync/config:/app/config:ro
-  - /home/yatui/stocking-sheet-sync/artifacts:/app/artifacts
-  - /home/yatui/stocking-sheet-sync/logs:/app/logs
+  - ./config:/app/config:ro
+  - ./artifacts:/app/artifacts
+  - ./logs:/app/logs
 ```
 
 宿主机映射的配置目录需要同时包含 `config.toml` 和随项目提供的 `rules.toml`。无需额外配置目录环境变量。宿主机 `.env` 通过Compose的 `env_file` 注入，修改后需重新创建容器。

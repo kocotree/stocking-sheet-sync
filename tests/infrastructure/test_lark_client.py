@@ -195,3 +195,53 @@ def test_native_rename_verifies_title_and_recovers_lost_response(tmp_path, mode)
         assert all(body == {"title": "完成"} for body in patches)
     finally:
         client.close()
+
+
+@pytest.mark.parametrize(
+    ("receiver", "id_type"),
+    [("ou_user", "open_id"), ("on_user", "union_id")],
+)
+def test_card_receiver_id_type_follows_prefix(tmp_path, monkeypatch, receiver, id_type):
+    client = FeishuClient(make_config(tmp_path), "app", "secret", "test")
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(client, "_request", request)
+    try:
+        client.send_card(receiver, {"schema": "2.0"})
+        assert calls[0]["params"] == {"receive_id_type": id_type}
+        assert calls[0]["json_body"]["receive_id"] == receiver
+    finally:
+        client.close()
+
+
+def test_notification_http_retry_keeps_message_uuid(tmp_path, monkeypatch):
+    import json
+
+    client = FeishuClient(make_config(tmp_path), "app", "secret", "test")
+    client._client.close()
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("消息响应丢失", request=request)
+        return httpx.Response(200, json={"code": 0, "data": {"message_id": "om_result"}})
+
+    client._client = httpx.Client(
+        base_url="https://example.invalid", transport=httpx.MockTransport(handler)
+    )
+    client._access_token = "test-token"
+    client._token_expires_at = time.monotonic() + 3600
+    monkeypatch.setattr(
+        "stocking_sheet_sync.infrastructure.feishu.client.time.sleep", lambda _: None
+    )
+    try:
+        result = client.send_card("ou_user", {"schema": "2.0"}, message_uuid="batch-receiver-1")
+        assert [request["uuid"] for request in requests] == ["batch-receiver-1"] * 2
+        assert result["message_id"] == "om_result"
+    finally:
+        client.close()

@@ -15,7 +15,9 @@ def setup(tmp_path, attempts=1):
     queue.take.return_value = QueuedTask("1-0", "rec_test")
     queue.status.return_value = {"attempts": str(attempts - 1)}
     queue.begin.return_value = attempts
-    return queue, Mock(), replace(make_config(tmp_path), queue_max_attempts=3)
+    service = Mock()
+    service.recover_delivered_notification.return_value = None
+    return queue, service, replace(make_config(tmp_path), queue_max_attempts=3)
 
 
 @pytest.mark.parametrize("result", ["copied", "unchanged", "skipped"])

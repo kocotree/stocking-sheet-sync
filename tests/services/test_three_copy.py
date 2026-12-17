@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from stocking_sheet_sync.domain.models import CopyResult
+from stocking_sheet_sync.domain.models import CopyResult, SyncSummary
 from stocking_sheet_sync.infrastructure.feishu.client import CopyRejected
 from tests.services.test_sync_service import make_service
 
@@ -67,6 +67,37 @@ def test_three_files_preserve_original_and_deliver_identical_filled_copy(tmp_pat
     assert again.result == "unchanged" and again.target_url == first.target_url
     assert redis.strings == saved and len(ops) == 3 and fills == ["copy-2"]
     assert files["copy-3"]["manual"] == 99
+
+
+def test_automatic_fill_freezes_confirmed_deadline_for_retry(tmp_path):
+    service, _, _, _, _, _, _ = setup(tmp_path, forecast=True)
+    service.config = replace(
+        service.config,
+        forecast_deadlines={"rec_test": "2027-09-30"},
+        sheet_ids={"rec_test": "demo01"},
+    )
+    claims, states = [], []
+
+    def fill(state, claim):
+        states.append(state)
+        claims.append((claim.forecast_deadline, getattr(claim, "sheet_id", "")))
+        return {"status": "retryable" if len(claims) == 1 else "completed"}
+
+    service.forecast_filler = fill
+    # A failed fill is delivered as the preserved original, so retry the fill stage
+    # directly using its processing backup to exercise the persisted FillState.
+    service.run_record("rec_test")
+    assert claims == [("2027-09-30", "demo01")]
+    state = states[0]
+    previous = service.store.get_fill(state)
+    assert previous.forecast_deadline == "2027-09-30"
+    service.config = replace(
+        service.config,
+        forecast_deadlines={"rec_test": "2027-10-31"},
+        sheet_ids={"rec_test": "other-sheet"},
+    )
+    service._fill_copy(state, SyncSummary())
+    assert claims == [("2027-09-30", "demo01"), ("2027-09-30", "demo01")]
 
 
 @pytest.mark.parametrize("status", ["needs_review", "retryable", "exception"])

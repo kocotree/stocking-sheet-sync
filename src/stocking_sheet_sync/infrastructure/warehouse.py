@@ -63,6 +63,20 @@ class SalesReader:
         sql = sql.replace("`", '"')
         query_started = False
         try:
+            if config.platform_url:
+                # 事务池不保留会话设置。第一条指令强制只读，设置仅对本事务生效。
+                with psycopg.connect(
+                    config.platform_url,
+                    prepare_threshold=None,
+                    connect_timeout=config.connect_timeout,
+                    row_factory=dict_row,
+                    tcp_user_timeout=30000,
+                ) as connection:
+                    connection.execute("SET TRANSACTION READ ONLY")
+                    connection.execute("SET LOCAL search_path = public")
+                    connection.execute("SET LOCAL statement_timeout = '30s'")
+                    query_started = True
+                    return connection.execute(sql, params).fetchall()
             with psycopg.connect(
                 host=config.host,
                 port=config.port,
@@ -94,6 +108,10 @@ class SalesReader:
     def _source_read(self, source: dict, sql: str, params: tuple) -> list[dict]:
         """根据来源配置读取数仓或源 PostgreSQL，返回结果行。"""
         if source.get("connection") == "postgres":
+            # 所有表名都由这两个配置字段经 identifier 构造，禁止扩展至其他源表。
+            allowed = {"jd_inventory_product_detail", "jd_inventory_product_detail_archive"}
+            if any(source[k] not in allowed for k in ("table", "archive_table") if source.get(k)):
+                raise ValueError("京东自营只允许读取商品明细和归档表")
             return self._read_postgres(sql, params)
         return self._read(sql, params)
 

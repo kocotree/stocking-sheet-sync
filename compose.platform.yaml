@@ -1,0 +1,90 @@
+name: stock-sync
+x-container: &container
+  image: ${STOCK_SYNC_IMAGE:?set STOCK_SYNC_IMAGE in release.env}
+  user: "1001:1001"
+  networks: [traefik]
+  labels:
+    traefik.enable: "false"
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  pids_limit: 64
+  cpus: 0.50
+  mem_limit: 384m
+  volumes:
+    - ./config:/app/config:ro
+  environment: &platform
+    STOCK_SYNC_PLATFORM: "1"
+    PYTHON_DOTENV_DISABLED: "1"
+    PYTHONDONTWRITEBYTECODE: "1"
+  env_file:
+    - path: .env.platform
+      format: raw
+
+x-runtime: &runtime
+  <<: *container
+  environment:
+    <<: *platform
+    MIGRATION_DATABASE_URL: ""
+  env_file:
+    - path: .env.platform
+      format: raw
+    - path: .env
+      format: raw
+
+services:
+  migrate:
+    <<: *container
+    profiles: [tools]
+    entrypoint: ["/app/.venv/bin/python", "-B", "-m", "stocking_sheet_sync.entrypoints.migrate"]
+    command: ["--help"]
+
+  check:
+    <<: *runtime
+    profiles: [tools]
+    entrypoint: ["/app/.venv/bin/python", "-B"]
+    command: ["-V"]
+
+  stocking-sheet-sync:
+    <<: *runtime
+    profiles: [live]
+    restart: unless-stopped
+    stop_grace_period: 330s
+    cpus: 1.0
+    mem_limit: 1g
+    volumes:
+      - ./config:/app/config:ro
+      - ./artifacts:/app/artifacts
+      - ./logs:/app/logs
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik
+      traefik.http.routers.stock-sync.rule: "Host(`stock-sync.kktree.cn`)"
+      traefik.http.routers.stock-sync.entrypoints: websecure
+      traefik.http.routers.stock-sync.tls: "true"
+      traefik.http.routers.stock-sync.tls.certresolver: letsencrypt
+      traefik.http.services.stock-sync.loadbalancer.server.port: "5000"
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-B", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5000/healthz',timeout=3).read()"]
+      interval: 60s
+      start_interval: 3s
+      start_period: 20s
+      timeout: 5s
+      retries: 3
+
+  stocking-sheet-monitor:
+    <<: *runtime
+    profiles: [live]
+    command: ["/app/.venv/bin/python", "-B", "-m", "stocking_sheet_sync.services.monitor"]
+    restart: unless-stopped
+    depends_on:
+      stocking-sheet-sync:
+        condition: service_healthy
+    cpus: 0.25
+    mem_limit: 256m
+    volumes:
+      - ./config:/app/config:ro
+      - ./monitor:/app/monitor
+
+networks:
+  traefik:
+    external: true

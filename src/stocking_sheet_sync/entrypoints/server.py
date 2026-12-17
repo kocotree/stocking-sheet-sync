@@ -8,7 +8,7 @@ from threading import Event, Thread
 from waitress import create_server
 
 from stocking_sheet_sync.entrypoints.web import create_app
-from stocking_sheet_sync.infrastructure.queue import TaskQueue
+from stocking_sheet_sync.infrastructure.queue import Inbox
 from stocking_sheet_sync.logging import configure_logging
 from stocking_sheet_sync.services.consumer import consume
 from stocking_sheet_sync.settings import load_config
@@ -31,7 +31,7 @@ def run(argv=None) -> int:
     config = load_config()
     configure_logging(config.log_level)
     stop = Event()
-    queue = TaskQueue(config)
+    queue = Inbox(config)
     server = None
     thread = None
     previous = {}
@@ -48,7 +48,9 @@ def run(argv=None) -> int:
         server = create_server(app, host=args.host, port=args.port, threads=4)
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, shutdown)
-        thread = Thread(target=consume, args=(config, stop), name="task-consumer", daemon=True)
+        thread = Thread(
+            target=consume, args=(config, stop, queue.wake), name="task-consumer", daemon=True
+        )
         thread.start()
         LOG.info("服务启动：http://%s:%s，后台处理已开启", args.host, args.port)
         server.run()
@@ -56,6 +58,7 @@ def run(argv=None) -> int:
         LOG.info("服务停止中，等待当前任务结束")
     finally:
         stop.set()
+        queue.wake.set()
         try:
             if server is not None:
                 server.close()
@@ -65,7 +68,6 @@ def run(argv=None) -> int:
                 thread.join(timeout=300)
                 if thread.is_alive():
                     LOG.warning("停止等待超时，未确认任务将在下次启动恢复")
-            queue.close()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
     return 0

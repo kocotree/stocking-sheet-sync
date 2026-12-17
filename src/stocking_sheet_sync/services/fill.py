@@ -75,7 +75,7 @@ class HistoryFiller:
 
         参数：
             copy：已确认创建成功的副本记录。
-            claim：Redis 中已占位的执行记录，包含预估日和本地报告目录。
+            claim：状态库中已占位的执行记录，包含预估日和本地报告目录。
             before：可选已读取的完整快照，用于分流时复用同一版本。
             sid：复用快照对应的工作表标识。
         返回值：completed、retryable 或 needs_review 状态及原因；写入异常后禁止自动重试。
@@ -110,7 +110,7 @@ class HistoryFiller:
             config["incremental"] = getattr(self, "incremental", False)
             rules = load_layout_config(self.config_path, config)
             if before is None:
-                sid = self.find_sheet(copy.target_token, config)
+                sid = claim.sheet_id or self.find_sheet(copy.target_token, config)
                 before = read_sheet(
                     copy.target_token, sid, client=self.client, archive_path=output / "before.xlsx"
                 )
@@ -118,9 +118,24 @@ class HistoryFiller:
             save("before.json", before)
             reader = self.reader_factory()
             resolve_sheet_styles(reader, before, config)
-            category = plan_market_layout(before, config, rules, recent_only=True)["category"]
-            if (category == "new" and not self.new_history) or (
-                category == "legacy" and not self.legacy_history
+            preview = plan_market_layout(before, config, rules, recent_only=True)
+            category = preview["category"]
+            styles = {
+                kind: {r["style"] for r in preview["style_rows"] if r["category"] == kind}
+                for kind in ("new", "legacy")
+            }
+            if any(i["reason"] == "style_classification_unresolved" for i in preview["issues"]):
+                return finish("needs_review", "存在无法识别的新老款，请核对款号")
+            if category == "mixed":
+                config["history_styles"] = set()
+                if self.new_history:
+                    config["history_styles"].update(styles["new"])
+                if self.legacy_history:
+                    config["history_styles"].update(styles["legacy"])
+            if (
+                (category == "new" and not self.new_history)
+                or (category == "legacy" and not self.legacy_history)
+                or ("history_styles" in config and not config["history_styles"])
             ):
                 LOG.info("历史填充按款式开关跳过：category=%s", category)
                 result = finish("completed", "该款式历史填充开关关闭")
@@ -149,15 +164,15 @@ class HistoryFiller:
                     or "表内商品身份未确认",
                 )
             company = None
-            if category == "legacy":
+            if category == "legacy" or (category == "mixed" and self.legacy_history):
                 company = resolve_company_sales(
                     before,
-                    report["layout"]["rows"],
+                    [row for row in report["layout"]["rows"] if row["style"] in styles["legacy"]],
                     report["catalog"],
                     date.fromisoformat(claim.as_of),
                     load_forecast_config(self.config_path),
                     self.company_window(reader, load_forecast_sources(self.config_path)),
-                    overwrite=config.get("overwrite", False),
+                    overwrite=category == "legacy" and config.get("overwrite", False),
                 )
                 report["company_source"] = company
                 rules["company_source"] = company
@@ -480,14 +495,17 @@ class ForecastFiller(HistoryFiller):
             config["overwrite"] = getattr(self, "overwrite", False)
             config["incremental"] = getattr(self, "incremental", False)
             rules = load_layout_config(self.config_path, config)
-            sid = self.find_sheet(copy.target_token, config)
+            sid = claim.sheet_id or self.find_sheet(copy.target_token, config)
             before = read_sheet(
                 copy.target_token, sid, client=self.client, archive_path=output / "before.xlsx"
             )
             save("before.json", before)
             reader = self.reader_factory()
             resolve_sheet_styles(reader, before, config)
-            category = plan_market_layout(before, config, rules, recent_only=True)["category"]
+            preview = plan_market_layout(before, config, rules, recent_only=True)
+            category = preview["category"]
+            if any(i["reason"] == "style_classification_unresolved" for i in preview["issues"]):
+                return finish("needs_review", "存在无法识别的新老款，请核对款号")
             if category == "new":
                 LOG.info("新品跳过预测：history=%s", self.new_history)
                 if self.new_history:
@@ -501,13 +519,16 @@ class ForecastFiller(HistoryFiller):
                     LOG.warning("新品预测规则未实现，保留预测为空并交付历史结果")
                 save("result.json", result)
                 return result
-            if category == "legacy" and not self.legacy_forecast:
+            if category in {"legacy", "mixed"} and not self.legacy_forecast:
                 result = super().__call__(copy, claim, before=before, sid=sid)
-                result["forecast_status"] = "disabled"
+                result["forecast_status"] = (
+                    "unsupported" if category == "mixed" and self.new_forecast else "disabled"
+                )
                 save("result.json", result)
                 return result
             product = inspect_sheet(before, config)
             sources = load_forecast_sources(self.config_path)
+            history_enabled = self.history or (category == "mixed" and self.new_history)
             report = inspect_forecast(
                 reader,
                 sorted({r["style"] for r in product["rows"]}),
@@ -519,6 +540,12 @@ class ForecastFiller(HistoryFiller):
                 requested_rows=product["rows"],
                 snapshot=before,
                 company_window=self.company_window(reader, sources),
+                new_history=self.new_history if category == "mixed" else None,
+                legacy_history=self.history,
+                forecast_deadline=(
+                    date.fromisoformat(claim.forecast_deadline) if claim.forecast_deadline else None
+                ),
+                zero_shipment_dates=claim.zero_shipment_dates,
             )
             write_forecast_report(output / "inspection", report)
             checked = check_forecast_target(before, report, config)
@@ -537,7 +564,8 @@ class ForecastFiller(HistoryFiller):
                         rules["forecast"].setdefault("future_headers", {})[field["platform"]] = (
                             field["header"]
                         )
-            rules["company_source"] = report["company_source"]
+            if category != "mixed" or self.history:
+                rules["company_source"] = report["company_source"]
             layout = build_update(before, config, rules, forecast=True)
             save("layout-request.json", layout)
             projected = project_layout(before, layout, config, rules)
@@ -553,7 +581,10 @@ class ForecastFiller(HistoryFiller):
                 from stocking_sheet_sync.services.reasons import target_reason
 
                 details = summarize_platform_fill(
-                    preflight, self.notification_config(config), history=self.history, report=report
+                    preflight,
+                    self.notification_config(config),
+                    history=history_enabled,
+                    report=report,
                 )
                 reasons = [
                     reason
@@ -585,7 +616,7 @@ class ForecastFiller(HistoryFiller):
                         forecast=True,
                         partial=True,
                     ),
-                    report["company_source"],
+                    rules.get("company_source"),
                     config,
                 ),
                 output,
@@ -595,10 +626,10 @@ class ForecastFiller(HistoryFiller):
             from stocking_sheet_sync.services.notification import summarize_platform_fill
 
             result = finish("completed")
-            result["history_status"] = "completed" if self.history else "disabled"
+            result["history_status"] = "completed" if history_enabled else "disabled"
             result["forecast_status"] = "completed"
             result["notification_details"] = summarize_platform_fill(
-                update, self.notification_config(config), history=self.history, report=report
+                update, self.notification_config(config), history=history_enabled, report=report
             )
             save("result.json", result)
             return result

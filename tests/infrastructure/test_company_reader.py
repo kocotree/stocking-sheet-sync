@@ -57,7 +57,8 @@ def test_invalid_ads_quantity_does_not_block_other_sku(value):
 def test_missing_and_duplicate_snapshots_are_not_zero(kind):
     p = provider()
     if kind == "empty":
-        p.reader._read.return_value = []
+        # This snapshot exists for other SKUs; missing requested SKUs are not zero.
+        p.reader._read.side_effect = [[], [{"present": 1}]]
     elif kind == "missing":
         p.reader._read.return_value = [{"sku": "B", "quantity": 0}]
     elif kind == "duplicate":
@@ -73,7 +74,28 @@ def test_missing_and_duplicate_snapshots_are_not_zero(kind):
     rows = p.window(["A", "B"], date(2026, 9, 6), date(2026, 10, 6))
     assert rows[0]["quantity"] is None
     assert rows[1]["quantity"] == (None if kind == "empty" else 0)
-    assert p.reader._read.call_count == 1
+    assert p.reader._read.call_count == (2 if kind == "empty" else 1)
+
+
+@pytest.mark.parametrize("missing_day", [False, True])
+def test_absent_company_snapshot_reconstructs_the_exact_window_from_validated_details(missing_day):
+    from datetime import timedelta
+
+    p = provider()
+    p._groups = {"shop": "公司"}
+    start, stop = date(2026, 11, 10), date(2026, 12, 10)
+    days = [{"day": str(start + timedelta(days=n))} for n in range(30)]
+    if missing_day:
+        days.pop()
+    p.reader._read.side_effect = [
+        [], [], days,
+        [{"sku": "A", "shop": "shop", "quantity": 12, "invalid_count": 0, "conflicts": 0}],
+    ]
+    rows = p.window(["A"], start, stop)
+    assert rows[0]["quantity"] == (None if missing_day else 15)
+    assert rows[0]["fallback_reason"] == "company_summary_day_missing"
+    assert bool(rows[0]["issues"]) == missing_day
+    assert p.reader.daily_window.call_args.args[0]["rolling_fields"] == {}
 
 
 def test_company_rejects_special_period_without_reading_source():

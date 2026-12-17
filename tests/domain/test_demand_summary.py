@@ -84,6 +84,48 @@ def test_summary_ignores_text_blanks_and_preserves_zero_like_sum():
     assert update["total_entries"][0]["expected_quantity"] == 0
 
 
+@pytest.mark.parametrize("cell", [{"value": 0}, {"value": 23}, {"formula": "=100", "value": 100}])
+def test_summary_preserves_manual_content_by_default(cell):
+    before, config, update = sample()
+    before["cells"]["G4"] = cell
+    supplement_row_summaries(update, before, config, [4])
+    assert not update["operations"]
+    assert not update.get("summary_replacements")
+
+
+@pytest.mark.parametrize("forecast", [False, True])
+def test_fill_pipelines_preserve_custom_summary(forecast):
+    from stocking_sheet_sync.domain.sheets.forecast_values import build_forecast_values
+    from stocking_sheet_sync.domain.sheets.values import build_sales_update
+    from tests.services.test_forecast_sheet import setup_sheet
+    from tests.services.test_layout_apply import config as forecast_config
+    from tests.services.test_layout_apply import rules
+    from tests.services.test_sales_fill import config as sales_config
+    from tests.services.test_sales_fill import ready
+
+    if forecast:
+        _, _, report, _, before = setup_sheet()
+        config = forecast_config()
+    else:
+        before, report = ready()
+        config = sales_config()
+    config["matching"]["summary_headers"] = ["需求汇总"]
+    before["column_count"] += 1
+    col = column_name(before["column_count"])
+    for row in range(1, before["row_count"] + 1):
+        before["cells"][f"{col}{row}"] = {}
+    before["cells"][f"{col}3"] = {"value": "需求汇总"}
+    before["cells"][f"{col}4"] = {"value": 23}
+    before["cells"][f"{col}6"] = {"formula": "=100", "value": 100}
+    update = (
+        build_forecast_values(before, report, config, rules(), history=True, forecast=True)
+        if forecast
+        else build_sales_update(before, report, config)
+    )
+    assert not update.get("summary_replacements")
+    assert not any(e["platform"] == "demand_summary" for e in update["total_entries"])
+
+
 @pytest.mark.parametrize("case", ["ambiguous", "missing_demand", "error"])
 def test_summary_rejects_ambiguous_or_invalid_inputs(case):
     before, config, update = sample()

@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: "通过预检后更新线上服务（默认只验证）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -14,9 +20,10 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-
   build-and-push:
     name: Build and push to ghcr
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -44,48 +51,55 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
+        id: image
         uses: docker/build-push-action@v7
         with:
           context: .
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ github.repository }}:latest
             ${{ env.REGISTRY }}/${{ github.repository }}:${{ steps.image-tag.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   deploy:
-    name: Deploy to server
+    name: Verify or update an active platform deployment
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     needs: build-and-push
-
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: stock-sync-production
+      cancel-in-progress: false
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Copy compose file to server
-        uses: appleboy/scp-action@v1.0.0
+      - name: Stage candidate without touching active services
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
         with:
-          host: ${{ secrets.SSH_HOST }}
-          port: ${{ secrets.SSH_PORT }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          passphrase: ${{ secrets.SSH_PRIVATE_KEY_PASSPHRASE }}
-          source: docker-compose.yaml
-          target: ${{ vars.DEPLOY_DIR }}
+          host: ${{ vars.SSH_HOST }}
+          port: ${{ vars.SSH_PORT }}
+          username: ${{ vars.SSH_USERNAME }}
+          key: ${{ secrets.KOCOTREE_SSH_PRIVATE_KEY }}
+          fingerprint: ${{ vars.SSH_HOST_FINGERPRINT }}
+          source: compose.platform.yaml,scripts/platform-release.sh
+          target: /opt/apps/stock-sync/.candidate
 
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1.2.5
+      - name: Check installed state and update by digest
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        env:
+          RELEASE_MODE: ${{ (github.event_name == 'push' || inputs.deploy) && 'deploy' || 'verify' }}
+          STOCK_SYNC_IMAGE: ghcr.io/${{ github.repository }}@${{ needs.build-and-push.outputs.digest }}
         with:
-          host: ${{ secrets.SSH_HOST }}
-          port: ${{ secrets.SSH_PORT }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          passphrase: ${{ secrets.SSH_PRIVATE_KEY_PASSPHRASE }}
+          host: ${{ vars.SSH_HOST }}
+          port: ${{ vars.SSH_PORT }}
+          username: ${{ vars.SSH_USERNAME }}
+          key: ${{ secrets.KOCOTREE_SSH_PRIVATE_KEY }}
+          fingerprint: ${{ vars.SSH_HOST_FINGERPRINT }}
+          envs: STOCK_SYNC_IMAGE,RELEASE_MODE
+          command_timeout: 12m
           script: |
-            set -e
-            cd "${{ vars.DEPLOY_DIR }}"
-            docker compose pull stocking-sheet-sync
-            docker compose up -d --remove-orphans stocking-sheet-sync
-            docker image prune -f
+            set -eu
+            cd /opt/apps/stock-sync
+            bash .candidate/scripts/platform-release.sh "$STOCK_SYNC_IMAGE" "$RELEASE_MODE"

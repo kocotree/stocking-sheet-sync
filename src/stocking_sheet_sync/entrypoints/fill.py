@@ -37,6 +37,7 @@ def run(argv: list[str] | None = None) -> int:
     parser.add_argument("--history", action="store_true", help="填充历史销量")
     parser.add_argument("--forecast", action="store_true", help="填充老款预估，新品预测暂不支持")
     parser.add_argument("--as-of", type=date.fromisoformat, help="基准日，默认上海当天日期")
+    parser.add_argument("--forecast-deadline", type=date.fromisoformat, help="本单确认的预测截止日")
     parser.add_argument("--sheet-id", help="指定工作表；默认使用链接中的sheet参数或自动识别")
     parser.add_argument(
         "--platform", action="append", help="平台ID或中文名称，可重复指定；默认全部"
@@ -53,6 +54,8 @@ def run(argv: list[str] | None = None) -> int:
     if sid and not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
         parser.error("工作表ID格式无效")
     as_of = args.as_of or datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    if args.forecast_deadline and (not args.forecast or args.forecast_deadline < as_of):
+        parser.error("预测截止日仅用于 --forecast，且不能早于基准日")
     attempt = uuid.uuid4().hex
     configure_logging()
     try:
@@ -99,6 +102,9 @@ def run(argv: list[str] | None = None) -> int:
                 report_path=str(output),
                 history_enabled=args.history,
                 forecast_enabled=args.forecast,
+                forecast_deadline=(
+                    args.forecast_deadline.isoformat() if args.forecast_deadline else ""
+                ),
             )
             filler = (
                 ForecastFiller(

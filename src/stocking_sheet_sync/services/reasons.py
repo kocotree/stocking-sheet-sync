@@ -41,6 +41,8 @@ ISSUE_NAMES = {
     "platform_results_incomplete": "平台计算结果不完整",
     "quantity_unavailable": "缺少可用数量",
     "target_conflict": "目标单元格已有不同内容",
+    "style_classification_unresolved": "存在无法识别的新老款，请核对款号",
+    "not_legacy_style": "款号不符合本次自动预估规则",
 }
 
 

@@ -17,3 +17,8 @@ dist/
 /artifacts/
 
 logs/
+
+# 平台注入与本机部署记录
+.env.platform
+release.env
+/monitor/

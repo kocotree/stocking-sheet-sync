@@ -37,6 +37,7 @@ def build_sales_update(
         for p in config["platforms"]
         if not config.get("selected_platforms") or p["id"] in config["selected_platforms"]
         for row in layout["rows"]
+        if "history_styles" not in config or row["style"] in config["history_styles"]
     }
     actual = [(e["platform"], e["row"]) for e in report["entries"]]
     if len(actual) != len(expected) or set(actual) != expected.keys():
@@ -180,5 +181,14 @@ def build_sales_update(
         },
         [r["row"] for r in layout["rows"]],
     )
-    supplement_row_summaries(result, snapshot, config, [r["row"] for r in layout["rows"]])
+    supplement_row_summaries(
+        result,
+        snapshot,
+        config,
+        [
+            r["row"]
+            for r in layout["rows"]
+            if "history_styles" not in config or r["style"] in config["history_styles"]
+        ],
+    )
     return result

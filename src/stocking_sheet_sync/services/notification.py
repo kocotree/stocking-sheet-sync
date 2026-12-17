@@ -171,7 +171,18 @@ def summarize_platform_fill(
             forecast_blocked[pid] = f"{name}：{reason}" + (
                 f"（{'、'.join(cells)}）" if cells else ""
             )
-    details = summarize_forecast(report, config, forecast_blocked) if report is not None else {}
+    forecast_report = (
+        {**report, "groups": [g for g in report["groups"] if not g.get("history_only")]}
+        if report is not None
+        else None
+    )
+    details = (
+        summarize_forecast(forecast_report, config, forecast_blocked)
+        if forecast_report is not None
+        else {}
+    )
+    if report is not None and any(g.get("history_only") for g in report["groups"]):
+        details["forecast"]["reasons"].append("新品预测暂不支持")
     source_results = (
         history_report["sources"]
         if history_report is not None
@@ -245,7 +256,11 @@ def summarize_platform_fill(
             relevant = [
                 (item, reason)
                 for item, reason in zip(scoped, scope_reasons, strict=True)
-                if key == "forecast" or item.get("metric") != "forecast"
+                if (
+                    key == "forecast"
+                    and any(g["style"] == item["style"] for g in forecast_report["groups"])
+                )
+                or (key == "history" and item.get("metric") != "forecast")
             ]
             if not relevant:
                 continue
@@ -261,7 +276,7 @@ def summarize_platform_fill(
                     and p["id"] not in forecast_blocked
                     and all(
                         item["status"] == "ready"
-                        for group in report["groups"]
+                        for group in forecast_report["groups"]
                         for item in group["platforms"]
                         if item["platform"] == p["id"]
                     )
@@ -380,6 +395,8 @@ def build_sync_card(
     if target_url:
         target_label = _escape_markdown(_clean_text(target_name)) or "查看结果表格"
         links.append(f"**搬运表格：** [{target_label}]({target_url})")
+    if details.get("refresh"):
+        links.append(_escape_markdown(_clean_text(details["refresh"])))
     content = "\n".join([*links, *texts])
     title = "下单需求 · " + title
     card = {

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import atexit
 import hmac
 import logging
 import re
@@ -8,7 +7,7 @@ from typing import Protocol
 
 from flask import Flask, jsonify, request
 
-from stocking_sheet_sync.infrastructure.queue import TaskQueue
+from stocking_sheet_sync.infrastructure.queue import Inbox
 from stocking_sheet_sync.logging import configure_logging
 from stocking_sheet_sync.settings import AppConfig, load_config
 
@@ -35,16 +34,11 @@ def create_app(
         raise ValueError("启动 Webhook 服务前必须配置 WEBHOOK_SECRET")
     configure_logging(app_config.log_level)
     logger = logging.getLogger("stocking_sheet_sync.entrypoints.web")
-    owned_resources = None
     if service is None:
-        service = TaskQueue(app_config)
-        owned_resources = service
+        service = Inbox(app_config)
 
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
-
-    if owned_resources is not None:
-        atexit.register(owned_resources.close)
 
     @app.get("/healthz")
     def healthz():
@@ -86,7 +80,7 @@ def create_app(
             return jsonify(
                 {
                     "status": "invalid_request",
-                    "message": "Webhook 自动创建独立批次，不接受 force 或 request_id",
+                    "message": "Webhook 自动入队，不接受 force 或 request_id",
                 }
             ), 400
 

@@ -3,7 +3,7 @@
 先进入项目目录：
 
 ```bash
-cd /Users/ranjyaa/code/stocking-sheet-sync
+cd /path/to/stocking-sheet-sync
 ```
 
 程序读取本地 `.env` 和 `config/`，无需启动Webhook服务。
@@ -73,7 +73,7 @@ uv run stocking-sheet-sync fill \
 - 数据源明确返回0时可以填0。
 - 新品只支持历史填充，预测暂不支持。
 - 基准日9月23日对应近30天：8月24日至9月22日。
-- 本地需要能连接数仓、京东自营源 PostgreSQL、Redis 和飞书；目标文件夹、通知接收人按本地配置执行。
+- 本地需要能连接数仓、京东自营源 PostgreSQL、应用 PostgreSQL 状态库和飞书；目标文件夹、通知接收人按本地配置执行。
 
 查看完整参数：
 

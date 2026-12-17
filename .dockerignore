@@ -9,3 +9,6 @@ config.toml
 config/config.toml
 
 logs/
+.env.platform
+release.env
+monitor/
